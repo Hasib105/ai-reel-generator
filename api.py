@@ -12,20 +12,22 @@ Endpoints:
 import os
 import uuid
 import asyncio
+import threading
 from pathlib import Path
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from dotenv import load_dotenv
 
 load_dotenv()
 
 from graph import reel_graph
-from state import ReelState
+from state import ReelState, create_initial_state, VALID_STYLES
+from nodes import _resolve_ffmpeg_executable
 
 app = FastAPI(
     title="AI Reel Generator",
@@ -42,6 +44,10 @@ app.add_middleware(
 
 # In-memory job store (use Redis for production)
 jobs: dict = {}
+jobs_lock = threading.Lock()
+
+# Job retention period (jobs older than this will be cleaned up)
+JOB_RETENTION_HOURS = int(os.getenv("JOB_RETENTION_HOURS", "24"))
 
 
 # ─────────────────────────────────────────────────────────────
@@ -53,6 +59,14 @@ class ReelRequest(BaseModel):
     style: str = Field("viral", example="viral")          # viral | educational | storytelling
     duration: int = Field(30, ge=15, le=60, example=30)   # seconds
     language: str = Field("english", example="english")
+
+    @field_validator("style")
+    @classmethod
+    def validate_style(cls, v: str) -> str:
+        normalized = v.lower().strip()
+        if normalized not in VALID_STYLES:
+            raise ValueError(f"style must be one of: {', '.join(VALID_STYLES)}")
+        return normalized
 
 class JobStatus(BaseModel):
     job_id: str
@@ -74,33 +88,15 @@ class JobStatus(BaseModel):
 
 async def run_pipeline(job_id: str, request: ReelRequest):
     """Run the LangGraph pipeline in the background."""
-    jobs[job_id]["status"] = "running"
+    with jobs_lock:
+        jobs[job_id]["status"] = "running"
 
-    initial_state: ReelState = {
-        "topic": request.topic,
-        "style": request.style,
-        "duration": request.duration,
-        "language": request.language,
-        "research_results": [],
-        "research_summary": "",
-        "hook": "",
-        "script": "",
-        "subtitles": [],
-        "caption": "",
-        "hashtags": [],
-        "cta": "",
-        "motion_style": "",
-        "video_query": "",
-        "background_video_path": None,
-        "voice_audio_path": None,
-        "music_path": None,
-        "srt_path": None,
-        "output_path": None,
-        "thumbnail_path": None,
-        "errors": [],
-        "current_step": "starting",
-        "completed": False,
-    }
+    initial_state = create_initial_state(
+        topic=request.topic,
+        style=request.style,
+        duration=request.duration,
+        language=request.language,
+    )
 
     try:
         # Run LangGraph pipeline
@@ -110,25 +106,27 @@ async def run_pipeline(job_id: str, request: ReelRequest):
             lambda: reel_graph.invoke(initial_state)
         )
 
-        jobs[job_id].update({
-            "status": "done" if final_state.get("completed") else "failed",
-            "current_step": final_state.get("current_step", "unknown"),
-            "output_path": final_state.get("output_path"),
-            "thumbnail_path": final_state.get("thumbnail_path"),
-            "script_preview": final_state.get("hook", "") + " " + final_state.get("script", "")[:150],
-            "motion_style": final_state.get("motion_style"),
-            "caption": final_state.get("caption"),
-            "hashtags": final_state.get("hashtags"),
-            "errors": final_state.get("errors", []),
-            "final_state": final_state,
-        })
+        with jobs_lock:
+            jobs[job_id].update({
+                "status": "done" if final_state.get("completed") else "failed",
+                "current_step": final_state.get("current_step", "unknown"),
+                "output_path": final_state.get("output_path"),
+                "thumbnail_path": final_state.get("thumbnail_path"),
+                "script_preview": final_state.get("hook", "") + " " + final_state.get("script", "")[:150],
+                "motion_style": final_state.get("motion_style"),
+                "caption": final_state.get("caption"),
+                "hashtags": final_state.get("hashtags"),
+                "errors": final_state.get("errors", []),
+                "final_state": final_state,
+            })
 
     except Exception as e:
-        jobs[job_id].update({
-            "status": "failed",
-            "current_step": "error",
-            "errors": [str(e)],
-        })
+        with jobs_lock:
+            jobs[job_id].update({
+                "status": "failed",
+                "current_step": "error",
+                "errors": [str(e)],
+            })
 
 
 # ─────────────────────────────────────────────────────────────
@@ -137,11 +135,13 @@ async def run_pipeline(job_id: str, request: ReelRequest):
 
 @app.get("/health")
 async def health():
+    ffmpeg_path = _resolve_ffmpeg_executable()
     return {
         "status": "ok",
         "gemini_key": bool(os.getenv("GOOGLE_API_KEY")),
         "tavily_key": bool(os.getenv("TAVILY_API_KEY")),
         "pexels_key": bool(os.getenv("PEXELS_API_KEY")),
+        "ffmpeg_available": bool(ffmpeg_path),
     }
 
 
@@ -150,16 +150,17 @@ async def generate_reel(request: ReelRequest, background_tasks: BackgroundTasks)
     """Start an async reel generation job."""
     job_id = str(uuid.uuid4())[:8]
 
-    jobs[job_id] = {
-        "job_id": job_id,
-        "status": "pending",
-        "current_step": "queued",
-        "created_at": datetime.utcnow().isoformat(),
-        "topic": request.topic,
-        "output_path": None,
-        "thumbnail_path": None,
-        "errors": [],
-    }
+    with jobs_lock:
+        jobs[job_id] = {
+            "job_id": job_id,
+            "status": "pending",
+            "current_step": "queued",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "topic": request.topic,
+            "output_path": None,
+            "thumbnail_path": None,
+            "errors": [],
+        }
 
     background_tasks.add_task(run_pipeline, job_id, request)
 
@@ -169,36 +170,39 @@ async def generate_reel(request: ReelRequest, background_tasks: BackgroundTasks)
 @app.get("/status/{job_id}", response_model=JobStatus)
 async def get_status(job_id: str):
     """Poll the status of a generation job."""
-    if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+    with jobs_lock:
+        if job_id not in jobs:
+            raise HTTPException(status_code=404, detail="Job not found")
 
-    job = jobs[job_id]
-    return JobStatus(
-        job_id=job["job_id"],
-        status=job["status"],
-        current_step=job["current_step"],
-        created_at=job["created_at"],
-        output_path=job.get("output_path"),
-        thumbnail_path=job.get("thumbnail_path"),
-        script_preview=job.get("script_preview"),
-        motion_style=job.get("motion_style"),
-        caption=job.get("caption"),
-        hashtags=job.get("hashtags"),
-        errors=job.get("errors"),
-    )
+        job = jobs[job_id]
+        return JobStatus(
+            job_id=job["job_id"],
+            status=job["status"],
+            current_step=job["current_step"],
+            created_at=job["created_at"],
+            output_path=job.get("output_path"),
+            thumbnail_path=job.get("thumbnail_path"),
+            script_preview=job.get("script_preview"),
+            motion_style=job.get("motion_style"),
+            caption=job.get("caption"),
+            hashtags=job.get("hashtags"),
+            errors=job.get("errors"),
+        )
 
 
 @app.get("/download/{job_id}")
 async def download_reel(job_id: str):
     """Download the finished reel MP4."""
-    if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+    with jobs_lock:
+        if job_id not in jobs:
+            raise HTTPException(status_code=404, detail="Job not found")
 
-    job = jobs[job_id]
-    if job["status"] != "done":
-        raise HTTPException(status_code=400, detail=f"Job status: {job['status']}")
+        job = jobs[job_id]
+        if job["status"] != "done":
+            raise HTTPException(status_code=400, detail=f"Job status: {job['status']}")
 
-    output_path = job.get("output_path")
+        output_path = job.get("output_path")
+
     if not output_path or not Path(output_path).exists():
         raise HTTPException(status_code=404, detail="Output file not found")
 
@@ -212,35 +216,99 @@ async def download_reel(job_id: str):
 @app.get("/script/{job_id}")
 async def get_script(job_id: str):
     """Get full script, caption, hashtags for a job."""
-    if job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
+    with jobs_lock:
+        if job_id not in jobs:
+            raise HTTPException(status_code=404, detail="Job not found")
 
-    job = jobs[job_id]
-    final = job.get("final_state", {})
+        job = jobs[job_id]
+        final = job.get("final_state", {})
 
-    return {
-        "hook": final.get("hook"),
-        "script": final.get("script"),
-        "cta": final.get("cta"),
-        "motion_style": final.get("motion_style"),
-        "caption": final.get("caption"),
-        "hashtags": final.get("hashtags"),
-        "subtitles": final.get("subtitles"),
-    }
+        return {
+            "hook": final.get("hook"),
+            "script": final.get("script"),
+            "cta": final.get("cta"),
+            "motion_style": final.get("motion_style"),
+            "caption": final.get("caption"),
+            "hashtags": final.get("hashtags"),
+            "subtitles": final.get("subtitles"),
+        }
 
 
 @app.get("/jobs")
 async def list_jobs():
     """List all jobs with their statuses."""
-    return [
-        {
-            "job_id": j["job_id"],
-            "topic": j.get("topic"),
-            "status": j["status"],
-            "created_at": j["created_at"],
-        }
-        for j in jobs.values()
-    ]
+    with jobs_lock:
+        return [
+            {
+                "job_id": j["job_id"],
+                "topic": j.get("topic"),
+                "status": j["status"],
+                "created_at": j["created_at"],
+            }
+            for j in jobs.values()
+        ]
+
+
+@app.delete("/jobs/{job_id}")
+async def delete_job(job_id: str):
+    """Delete a specific job and its associated files."""
+    with jobs_lock:
+        if job_id not in jobs:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        job = jobs[job_id]
+
+        # Don't allow deleting running jobs
+        if job["status"] == "running":
+            raise HTTPException(status_code=400, detail="Cannot delete a running job")
+
+        # Optionally delete associated files
+        for path_key in ("output_path", "thumbnail_path"):
+            path = job.get(path_key)
+            if path and Path(path).exists():
+                try:
+                    Path(path).unlink()
+                except OSError:
+                    pass
+
+        del jobs[job_id]
+
+    return {"message": f"Job {job_id} deleted"}
+
+
+@app.post("/jobs/cleanup")
+async def cleanup_jobs():
+    """Remove jobs older than JOB_RETENTION_HOURS."""
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=JOB_RETENTION_HOURS)
+    removed = []
+
+    with jobs_lock:
+        to_remove = []
+        for job_id, job in jobs.items():
+            if job["status"] == "running":
+                continue
+
+            try:
+                created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
+                if created < cutoff:
+                    to_remove.append(job_id)
+            except (ValueError, KeyError):
+                continue
+
+        for job_id in to_remove:
+            job = jobs[job_id]
+            # Clean up files
+            for path_key in ("output_path", "thumbnail_path"):
+                path = job.get(path_key)
+                if path and Path(path).exists():
+                    try:
+                        Path(path).unlink()
+                    except OSError:
+                        pass
+            del jobs[job_id]
+            removed.append(job_id)
+
+    return {"removed": removed, "count": len(removed)}
 
 
 if __name__ == "__main__":

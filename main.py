@@ -33,7 +33,7 @@ def generate(
     """🎬 Generate an AI-powered short-form video reel."""
 
     from graph import reel_graph
-    from state import ReelState
+    from state import create_initial_state, VALID_STYLES
 
     console.print(Panel.fit(
         f"[bold magenta]🚀 AI Reel Generator[/bold magenta]\n"
@@ -55,31 +55,17 @@ def generate(
         if "GOOGLE_API_KEY" in missing:
             raise typer.Exit(1)
 
-    initial_state: ReelState = {
-        "topic": topic,
-        "style": style,
-        "duration": duration,
-        "language": language,
-        "research_results": [],
-        "research_summary": "",
-        "hook": "",
-        "script": "",
-        "subtitles": [],
-        "caption": "",
-        "hashtags": [],
-        "cta": "",
-        "motion_style": "",
-        "video_query": "",
-        "background_video_path": None,
-        "voice_audio_path": None,
-        "music_path": None,
-        "srt_path": None,
-        "output_path": None,
-        "thumbnail_path": None,
-        "errors": [],
-        "current_step": "starting",
-        "completed": False,
-    }
+    # Validate style
+    if style.lower() not in VALID_STYLES:
+        console.print(f"[red]✗ Invalid style '{style}'. Must be one of: {', '.join(VALID_STYLES)}[/red]")
+        raise typer.Exit(1)
+
+    initial_state = create_initial_state(
+        topic=topic,
+        style=style,
+        duration=duration,
+        language=language,
+    )
 
     # Run the pipeline
     console.print("\n[bold]Running LangGraph pipeline...[/bold]\n")

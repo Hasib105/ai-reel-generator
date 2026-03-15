@@ -106,7 +106,7 @@ def research_node(state: ReelState) -> ReelState:
 # ─────────────────────────────────────────────────────────────
 
 def script_node(state: ReelState) -> ReelState:
-    """Use Gemini to generate hook, script, subtitles, caption, hashtags."""
+    """Use Gemini to generate hook, script, structured segments with timing + animations."""
     console.print("[bold cyan]✍️  Generating script with Gemini...[/bold cyan]")
 
     client = genai.Client(api_key=settings.google_api_key or os.getenv("GOOGLE_API_KEY"))
@@ -117,39 +117,78 @@ def script_node(state: ReelState) -> ReelState:
         "storytelling": "Tell a mini story with tension and resolution.",
     }
     style_hint = style_instructions.get(state.get("style", "viral"), "")
+    duration = state.get('duration', 30)
 
     prompt = f"""
-You are an expert short-form video scriptwriter for Instagram Reels and TikTok.
+You are an expert short-form video scriptwriter AND motion-graphics director for Instagram Reels and TikTok.
 
 RESEARCH CONTEXT:
 {state.get("research_summary", f"Topic: {state['topic']}")}
 
-TASK: Create a {state.get('duration', 30)}-second reel script.
+TASK: Create a {duration}-second reel with PRECISE scene-by-scene timing.
 Style: {state.get('style', 'viral')} — {style_hint}
 Language: {state.get('language', 'English')}
 
 OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences:
 {{
   "hook": "First 3-second grabber sentence (max 10 words, must stop the scroll)",
-  "script": "Full voiceover script (spoken naturally, ~{state.get('duration', 30) * 2} words)",
-  "subtitles": [
-    {{"start": 0.0, "end": 3.0, "text": "subtitle line 1"}},
-    {{"start": 3.0, "end": 7.0, "text": "subtitle line 2"}}
+  "script": "Full voiceover script (spoken naturally, ~{duration * 2} words)",
+  "segments": [
+    {{
+      "text": "Short text shown ON SCREEN (max 6 words, punchy, like a subtitle)",
+      "voiceover": "What the narrator says during this segment (can be longer than text)",
+      "duration": 3.0,
+      "animation": "fade_in",
+      "delay_before": 0.0
+    }},
+    {{
+      "text": "Next screen text",
+      "voiceover": "Narrator continues here",
+      "duration": 3.5,
+      "animation": "slide_up",
+      "delay_before": 0.3
+    }}
   ],
   "caption": "Instagram caption (1-2 sentences, engaging)",
   "hashtags": ["hashtag1", "hashtag2", "hashtag3", "hashtag4", "hashtag5"],
   "cta": "Call-to-action line (e.g. Follow for more, Comment below, etc.)",
-    "video_query": "3-word Pexels search query for background video (e.g. 'technology future city')",
-    "motion_style": "One of: cinematic_drift | punch_zoom | smooth_parallax | energetic_sway | static_lock"
+  "video_query": "3-word Pexels search query for background video (e.g. 'technology future city')",
+  "motion_style": "One of: cinematic_drift | punch_zoom | smooth_parallax | energetic_sway | static_lock"
 }}
 
-Rules:
+CRITICAL RULES FOR SEGMENTS:
+1. The FIRST segment is always the hook (duration ~3 seconds, animation "zoom_in" or "pop")
+2. The LAST segment should be the CTA (animation "fade_in")
+3. Each segment = ONE sentence or ONE idea shown on screen
+4. Duration per segment: between 2.0 and 4.0 seconds
+5. Total of all (duration + delay_before) MUST equal approximately {duration} seconds
+6. If the topic involves a LIST (e.g. "5 tools", "3 tips", "7 reasons"):
+   - EACH ITEM must be its OWN separate segment — NO cramming multiple items into one segment
+   - Example for "5 AI tools": 5 separate segments, one per tool
+   - Each item segment text should be just the item name/phrase (max 6 words)
+7. delay_before adds a visual gap/breathing room between segments (0.0 to 0.5 seconds)
+8. text = what appears on screen (SHORT, max 6 words, impactful)
+9. voiceover = what narrator says (can be longer, natural speech)
+
+ANIMATION OPTIONS (choose per segment to create variety):
+- "fade_in": Text smoothly fades in and fades out — use for calm, professional reveals
+- "slide_up": Text slides up from below with bounce — use for list items, energetic reveals
+- "slide_down": Text slides down from above smoothly — use for dramatic statements
+- "zoom_in": Text zooms in with smooth entrance — use for hooks, shocking reveals
+- "pop": Text pops in with elastic bounce — use for fun, playful, exciting content
+- "scale_bounce": Text bounces with elastic effect — use for emphasis, numbers, stats
+- "shake": Text enters with attention-grabbing shake — use for warnings, important facts
+- "wave": Text gently waves — use for calm, flowing content
+- "typewriter": Text snaps in quickly — use for quotes, technical content
+
+VARIETY RULE: Do NOT use the same animation for all segments. Mix at least 3-4 different animation types across the reel to keep it visually dynamic and engaging.
+
+Additional rules:
 - Hook must create instant curiosity or shock
-- Script must be conversational, not robotic
-- Each subtitle line: max 6 words, punchy
+- Script (voiceover combined) must be conversational, not robotic
 - Include exactly 8-10 hashtags
 - video_query must be visual and cinematic
-- Choose motion_style that best matches topic energy and style:
+- Choose motion_style that best matches topic energy:
     - cinematic_drift: premium, emotional, calm authority
     - punch_zoom: intense, dramatic, high tension reveals
     - smooth_parallax: clean educational explainers
@@ -167,13 +206,28 @@ Rules:
 
     data = json.loads(raw)
 
+    # Extract segments and validate/fix them
+    segments = data.get("segments", [])
+    segments = _validate_segments(segments, duration)
+
+    # Build legacy subtitles from segments for SRT compatibility
+    subtitles = _segments_to_subtitles(segments)
+
     console.print(f"[green]✓ Hook: {data['hook'][:60]}...[/green]")
+    console.print(f"[green]✓ Generated {len(segments)} scene segments[/green]")
+
+    for i, seg in enumerate(segments):
+        anim = seg.get('animation', 'fade_in')
+        dur = seg.get('duration', 3.0)
+        text = seg.get('text', '')[:40]
+        console.print(f"  [dim]  Seg {i+1}: [{anim}] {dur}s — \"{text}\"[/dim]")
 
     return {
         **state,
         "hook": data["hook"],
         "script": data["script"],
-        "subtitles": data.get("subtitles", []),
+        "segments": segments,
+        "subtitles": subtitles,
         "caption": data["caption"],
         "hashtags": data.get("hashtags", []),
         "cta": data.get("cta", "Follow for more!"),
@@ -181,6 +235,67 @@ Rules:
         "motion_style": data.get("motion_style", ""),
         "current_step": "script_done",
     }
+
+
+def _validate_segments(segments: list, target_duration: int) -> list:
+    """Validate and fix AI-generated segments to ensure proper timing."""
+    if not segments:
+        return []
+
+    valid_animations = {
+        "fade_in", "fade_out", "slide_up", "slide_down",
+        "zoom_in", "pop", "typewriter", "scale_bounce",
+        "shake", "wave",
+    }
+
+    cleaned = []
+    for seg in segments:
+        s = {
+            "text": str(seg.get("text", "")).strip(),
+            "voiceover": str(seg.get("voiceover", "")).strip(),
+            "duration": float(seg.get("duration", 3.0)),
+            "animation": str(seg.get("animation", "fade_in")).strip().lower(),
+            "delay_before": float(seg.get("delay_before", 0.0)),
+        }
+        # Clamp duration
+        s["duration"] = max(1.5, min(6.0, s["duration"]))
+        # Clamp delay
+        s["delay_before"] = max(0.0, min(1.0, s["delay_before"]))
+        # Fallback animation
+        if s["animation"] not in valid_animations:
+            s["animation"] = "fade_in"
+        if s["text"]:
+            cleaned.append(s)
+
+    if not cleaned:
+        return []
+
+    # Scale timing to fit target_duration
+    total_time = sum(s["duration"] + s["delay_before"] for s in cleaned)
+    if total_time > 0 and abs(total_time - target_duration) > 2.0:
+        scale = target_duration / total_time
+        for s in cleaned:
+            s["duration"] = round(s["duration"] * scale, 2)
+            s["delay_before"] = round(s["delay_before"] * scale, 2)
+            s["duration"] = max(1.5, s["duration"])
+
+    return cleaned
+
+
+def _segments_to_subtitles(segments: list) -> list:
+    """Convert structured segments to legacy subtitle format for SRT generation."""
+    subtitles = []
+    current_time = 0.0
+    for seg in segments:
+        start = current_time + seg.get("delay_before", 0.0)
+        end = start + seg.get("duration", 3.0)
+        subtitles.append({
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "text": seg.get("text", ""),
+        })
+        current_time = end
+    return subtitles
 
 
 def _pick_motion_style(state: ReelState) -> str:
@@ -457,7 +572,7 @@ def _create_placeholder_video(path: str):
 # ─────────────────────────────────────────────────────────────
 
 def subtitle_node(state: ReelState) -> ReelState:
-    """Generate an SRT subtitle file from Gemini's subtitle data."""
+    """Generate an SRT subtitle file from the segment/subtitle data."""
     console.print("[bold cyan]📝 Generating subtitle file...[/bold cyan]")
 
     output_dir = Path(os.getenv("OUTPUT_DIR", "./output"))
@@ -516,8 +631,11 @@ def subtitle_node(state: ReelState) -> ReelState:
 
 def ffmpeg_node(state: ReelState) -> ReelState:
     """
-    Merge background video + voiceover + subtitles + optional music
+    Merge background video + voiceover + animated text segments + optional music
     into a final vertical reel (1080x1920, 9:16).
+
+    Instead of static SRT subtitles, each AI-generated segment is rendered as
+    an individually animated drawtext overlay with fade/slide/zoom/pop effects.
     """
     console.print("[bold cyan]🎬 Compositing reel with FFmpeg...[/bold cyan]")
 
@@ -529,9 +647,9 @@ def ffmpeg_node(state: ReelState) -> ReelState:
 
     bg_video    = state.get("background_video_path", "")
     voice_audio = state.get("voice_audio_path", "")
-    srt_path    = state.get("srt_path", "")
     music_path  = state.get("music_path", "")
     duration    = state.get("duration", 30)
+    segments    = state.get("segments", [])
 
     width  = int(os.getenv("REEL_WIDTH", 1080))
     height = int(os.getenv("REEL_HEIGHT", 1920))
@@ -544,58 +662,31 @@ def ffmpeg_node(state: ReelState) -> ReelState:
 
     vf = _build_background_motion_filter(width, height, motion_style, motion_seed)
 
-    # Add an animated hook title in the first few seconds.
-    hook_text = (state.get("hook") or "").replace("\n", " ").strip()
-    if hook_text:
-        hook_max_chars = int(os.getenv("REEL_HOOK_MAX_CHARS", "18"))
-        hook_max_lines = int(os.getenv("REEL_HOOK_MAX_LINES", "2"))
-        hook_font = os.getenv("REEL_HOOK_FONT", "Arial")
-        hook_font_size = int(os.getenv("REEL_HOOK_FONT_SIZE", "72"))
+    # ── Add per-segment animated text overlays ────────────────
+    segment_filters = _build_segment_drawtext_filters(segments, state)
+    if segment_filters:
+        vf += segment_filters
+        console.print(f"[green]✓ Added {len(segments)} animated text segments[/green]")
+    else:
+        # Fallback: use SRT subtitles if no segments are available
+        srt_path = state.get("srt_path", "")
+        if srt_path and Path(srt_path).exists():
+            sub_font = os.getenv("REEL_SUB_FONT", "Montserrat").replace("'", "")
+            sub_size = int(os.getenv("REEL_SUB_SIZE", "56"))
+            sub_margin_v = int(os.getenv("REEL_SUB_MARGIN_V", "120"))
+            sub_margin_h = int(os.getenv("REEL_SUB_MARGIN_H", "70"))
+            sub_outline = int(os.getenv("REEL_SUB_OUTLINE", "3"))
+            sub_shadow = int(os.getenv("REEL_SUB_SHADOW", "1"))
 
-        hook_text = _fit_caption_text(hook_text, max_chars=hook_max_chars, max_lines=hook_max_lines)
-        hook_text = (
-            hook_text
-            .replace("\\", r"\\")
-            .replace(":", r"\:")
-            .replace("'", r"\'")
-            .replace("%", r"\%")
-            .replace("\n", r"\n")
-        )
-        hook_font = hook_font.replace("'", "")
-
-        # Smooth fade in/out via alpha and a gentle upward slide via y-expression.
-        vf += (
-            f",drawtext=text='{hook_text}'"
-            f":font='{hook_font}'"
-            f":fontsize={hook_font_size}"
-            f":fontcolor=white"
-            f":borderw=4"
-            f":bordercolor=black@0.75"
-            f":x='(w-text_w)/2'"
-            f":y='h*0.22-40+70*exp(-2.8*t)'"
-            f":alpha='if(lt(t,0.35),t/0.35,if(lt(t,3.2),1,if(lt(t,4.0),(4.0-t)/0.8,0)))'"
-            f":enable='between(t,0,4.0)'"
-        )
-
-    # Add subtitles if available
-    if srt_path and Path(srt_path).exists():
-        sub_font = os.getenv("REEL_SUB_FONT", "Montserrat")
-        sub_size = int(os.getenv("REEL_SUB_SIZE", "56"))
-        sub_margin_v = int(os.getenv("REEL_SUB_MARGIN_V", "120"))
-        sub_margin_h = int(os.getenv("REEL_SUB_MARGIN_H", "70"))
-        sub_outline = int(os.getenv("REEL_SUB_OUTLINE", "3"))
-        sub_shadow = int(os.getenv("REEL_SUB_SHADOW", "1"))
-        sub_font = sub_font.replace("'", "")
-
-        srt_escaped = srt_path.replace("\\", "/").replace(":", "\\:")
-        vf += (
-            f",subtitles='{srt_escaped}'"
-            f":force_style='FontName={sub_font},FontSize={sub_size},"
-            f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00202020,"
-            f"BackColour=&H90000000,Bold=1,Alignment=2,WrapStyle=2,"
-            f"BorderStyle=3,MarginL={sub_margin_h},MarginR={sub_margin_h},"
-            f"MarginV={sub_margin_v},Outline={sub_outline},Shadow={sub_shadow}'"
-        )
+            srt_escaped = srt_path.replace("\\", "/").replace(":", "\\\\:")
+            vf += (
+                f",subtitles='{srt_escaped}'"
+                f":force_style='FontName={sub_font},FontSize={sub_size},"
+                f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00202020,"
+                f"BackColour=&H90000000,Bold=1,Alignment=2,WrapStyle=2,"
+                f"BorderStyle=3,MarginL={sub_margin_h},MarginR={sub_margin_h},"
+                f"MarginV={sub_margin_v},Outline={sub_outline},Shadow={sub_shadow}'"
+            )
 
     # ── Build command ─────────────────────────────────────────
     ffmpeg_bin = _resolve_ffmpeg_executable()
@@ -682,6 +773,460 @@ def ffmpeg_node(state: ReelState) -> ReelState:
         "output_path": output_path,
         "current_step": "ffmpeg_done",
     }
+
+
+# ─────────────────────────────────────────────────────────────
+# TEXT STYLING CONFIGURATION
+# ─────────────────────────────────────────────────────────────
+
+class TextStyle:
+    """Configuration for different text styles used in reels."""
+
+    # Font families (system fonts that work cross-platform)
+    FONT_HOOK = os.getenv("REEL_FONT_HOOK", "Impact")
+    FONT_EMPHASIS = os.getenv("REEL_FONT_EMPHASIS", "Arial Black")
+    FONT_BODY = os.getenv("REEL_FONT_BODY", "Arial")
+    FONT_CTA = os.getenv("REEL_FONT_CTA", "Arial Black")
+
+    # Font sizes
+    SIZE_HOOK = int(os.getenv("REEL_SIZE_HOOK", "78"))
+    SIZE_EMPHASIS = int(os.getenv("REEL_SIZE_EMPHASIS", "64"))
+    SIZE_BODY = int(os.getenv("REEL_SIZE_BODY", "54"))
+    SIZE_CTA = int(os.getenv("REEL_SIZE_CTA", "58"))
+
+    # Colors (FFmpeg format: white, yellow, #RRGGBB, etc.)
+    COLOR_PRIMARY = os.getenv("REEL_COLOR_PRIMARY", "white")
+    COLOR_HIGHLIGHT = os.getenv("REEL_COLOR_HIGHLIGHT", "#FFD700")  # Gold
+    COLOR_ACCENT = os.getenv("REEL_COLOR_ACCENT", "#00D4FF")  # Cyan
+    COLOR_CTA = os.getenv("REEL_COLOR_CTA", "#FF6B6B")  # Coral red
+
+    # Background box settings
+    BOX_ENABLED = os.getenv("REEL_BOX_ENABLED", "true").lower() == "true"
+    BOX_COLOR = os.getenv("REEL_BOX_COLOR", "black@0.7")
+    BOX_BORDER_W = int(os.getenv("REEL_BOX_BORDER", "20"))
+
+    # Shadow/glow settings
+    SHADOW_ENABLED = os.getenv("REEL_SHADOW_ENABLED", "true").lower() == "true"
+    SHADOW_COLOR = os.getenv("REEL_SHADOW_COLOR", "black@0.8")
+    SHADOW_X = int(os.getenv("REEL_SHADOW_X", "3"))
+    SHADOW_Y = int(os.getenv("REEL_SHADOW_Y", "3"))
+
+    # Border/outline
+    BORDER_WIDTH = int(os.getenv("REEL_BORDER_WIDTH", "5"))
+    BORDER_COLOR = os.getenv("REEL_BORDER_COLOR", "black@0.9")
+
+    # Text positioning (percentage of screen height)
+    POS_HOOK_Y = float(os.getenv("REEL_POS_HOOK_Y", "0.38"))
+    POS_BODY_Y = float(os.getenv("REEL_POS_BODY_Y", "0.70"))
+    POS_CTA_Y = float(os.getenv("REEL_POS_CTA_Y", "0.82"))
+
+    # Animation timing
+    ANIM_FADE_IN = float(os.getenv("REEL_ANIM_FADE_IN", "0.25"))
+    ANIM_FADE_OUT = float(os.getenv("REEL_ANIM_FADE_OUT", "0.35"))
+
+    # Max characters per line
+    MAX_CHARS = int(os.getenv("REEL_MAX_CHARS", "22"))
+    MAX_LINES = int(os.getenv("REEL_MAX_LINES", "2"))
+
+
+def _escape_drawtext(text: str) -> str:
+    """Escape text for FFmpeg drawtext filter."""
+    return (
+        text
+        .replace("\\", r"\\")
+        .replace(":", r"\:")
+        .replace("'", r"\'")
+        .replace("%", r"\%")
+        .replace("\n", r"\n")
+    )
+
+
+def _get_segment_type(index: int, total: int, text: str) -> str:
+    """Determine segment type based on position and content."""
+    text_lower = text.lower()
+
+    # First segment is always hook
+    if index == 0:
+        return "hook"
+
+    # Last segment is usually CTA
+    if index == total - 1:
+        cta_keywords = ["follow", "subscribe", "comment", "like", "share", "click", "tap", "swipe"]
+        if any(kw in text_lower for kw in cta_keywords):
+            return "cta"
+
+    # Check for emphasis keywords (numbers, questions, exclamations)
+    if any(c.isdigit() for c in text) or "?" in text or "!" in text:
+        return "emphasis"
+
+    # Check for list items (numbered or bulleted content)
+    if text[0].isdigit() or text.startswith(("•", "-", "→", "►")):
+        return "list_item"
+
+    return "body"
+
+
+def _get_style_for_segment(seg_type: str) -> dict:
+    """Get font, size, color configuration for a segment type."""
+    styles = {
+        "hook": {
+            "font": TextStyle.FONT_HOOK,
+            "size": TextStyle.SIZE_HOOK,
+            "color": TextStyle.COLOR_PRIMARY,
+            "y_pos": TextStyle.POS_HOOK_Y,
+            "box": True,
+            "shadow_layers": 2,
+        },
+        "emphasis": {
+            "font": TextStyle.FONT_EMPHASIS,
+            "size": TextStyle.SIZE_EMPHASIS,
+            "color": TextStyle.COLOR_HIGHLIGHT,
+            "y_pos": TextStyle.POS_BODY_Y,
+            "box": True,
+            "shadow_layers": 1,
+        },
+        "list_item": {
+            "font": TextStyle.FONT_BODY,
+            "size": TextStyle.SIZE_BODY,
+            "color": TextStyle.COLOR_ACCENT,
+            "y_pos": TextStyle.POS_BODY_Y,
+            "box": True,
+            "shadow_layers": 1,
+        },
+        "cta": {
+            "font": TextStyle.FONT_CTA,
+            "size": TextStyle.SIZE_CTA,
+            "color": TextStyle.COLOR_CTA,
+            "y_pos": TextStyle.POS_CTA_Y,
+            "box": True,
+            "shadow_layers": 1,
+        },
+        "body": {
+            "font": TextStyle.FONT_BODY,
+            "size": TextStyle.SIZE_BODY,
+            "color": TextStyle.COLOR_PRIMARY,
+            "y_pos": TextStyle.POS_BODY_Y,
+            "box": TextStyle.BOX_ENABLED,
+            "shadow_layers": 1,
+        },
+    }
+    return styles.get(seg_type, styles["body"])
+
+
+def _build_eased_alpha(start: float, end: float, fade_in: float, fade_out: float) -> str:
+    """
+    Build smooth eased alpha expression using sine easing.
+    Creates professional-looking fade in/out with smooth acceleration.
+    """
+    # Sine easing: sin(x * PI/2) for smooth acceleration
+    # FFmpeg doesn't have PI, so we use 1.5708 ≈ PI/2
+    hold_start = start + fade_in
+    hold_end = end - fade_out
+
+    return (
+        f"'if(lt(t,{start:.3f}),0,"
+        f"if(lt(t,{hold_start:.3f}),"
+        f"sin((t-{start:.3f})/{fade_in:.3f}*1.5708),"
+        f"if(lt(t,{hold_end:.3f}),1,"
+        f"if(lt(t,{end:.3f}),"
+        f"sin(1.5708+({end:.3f}-t)/{fade_out:.3f}*1.5708)*0.5+0.5,"
+        f"0))))'"
+    )
+
+
+def _build_segment_drawtext_filters(segments: list, state: dict) -> str:
+    """
+    Build professional animated text overlays using FFmpeg drawtext.
+
+    Features:
+    - Multiple font styles based on content type (hook, body, CTA, emphasis)
+    - Text background boxes for readability
+    - Smooth eased animations (sine easing)
+    - Shadow/glow effects for depth
+    - Consistent center alignment
+    - Word highlighting for emphasis words
+    """
+    if not segments:
+        return ""
+
+    filter_chain = ""
+    current_time = 0.0
+    total_segments = len(segments)
+
+    for i, seg in enumerate(segments):
+        delay = seg.get("delay_before", 0.0)
+        dur = seg.get("duration", 3.0)
+        anim = seg.get("animation", "fade_in")
+        raw_text = seg.get("text", "").strip()
+
+        if not raw_text:
+            current_time += delay + dur
+            continue
+
+        seg_start = current_time + delay
+        seg_end = seg_start + dur
+        current_time = seg_end
+
+        # Determine segment type and get style
+        seg_type = _get_segment_type(i, total_segments, raw_text)
+        style = _get_style_for_segment(seg_type)
+
+        # Fit text to screen width
+        fitted = _fit_caption_text(
+            raw_text,
+            max_chars=TextStyle.MAX_CHARS,
+            max_lines=TextStyle.MAX_LINES
+        )
+        escaped = _escape_drawtext(fitted)
+
+        # Animation timing
+        fade_in = min(TextStyle.ANIM_FADE_IN, dur * 0.12)
+        fade_out = min(TextStyle.ANIM_FADE_OUT, dur * 0.18)
+
+        # Build the layered text effect
+        text_filters = _build_layered_text(
+            text=escaped,
+            style=style,
+            animation=anim,
+            start=seg_start,
+            end=seg_end,
+            fade_in=fade_in,
+            fade_out=fade_out,
+            seg_type=seg_type,
+        )
+
+        filter_chain += text_filters
+
+    return filter_chain
+
+
+def _build_layered_text(
+    text: str,
+    style: dict,
+    animation: str,
+    start: float,
+    end: float,
+    fade_in: float,
+    fade_out: float,
+    seg_type: str,
+) -> str:
+    """
+    Build multi-layered text effect with shadow, glow, and main text.
+    This creates depth and makes text pop against any background.
+    """
+    layers = ""
+
+    font = style["font"].replace("'", "")
+    size = style["size"]
+    color = style["color"]
+    y_pos = style["y_pos"]
+
+    # Get animation expressions
+    alpha_expr, x_expr, y_expr = _get_pro_animation_expressions(
+        animation, start, end, fade_in, fade_out, y_pos
+    )
+
+    # Layer 1: Background box (if enabled)
+    if style.get("box") and TextStyle.BOX_ENABLED:
+        layers += (
+            f",drawtext=text='{text}'"
+            f":font='{font}'"
+            f":fontsize={size}"
+            f":fontcolor={TextStyle.BOX_COLOR}"
+            f":box=1"
+            f":boxcolor={TextStyle.BOX_COLOR}"
+            f":boxborderw={TextStyle.BOX_BORDER_W}"
+            f":x={x_expr}"
+            f":y={y_expr}"
+            f":alpha={alpha_expr}"
+            f":enable='between(t,{start:.3f},{end:.3f})'"
+        )
+
+    # Layer 2: Shadow layers for depth
+    if TextStyle.SHADOW_ENABLED:
+        shadow_count = style.get("shadow_layers", 1)
+        for s in range(shadow_count, 0, -1):
+            shadow_offset = TextStyle.SHADOW_X * s
+            shadow_y_offset = TextStyle.SHADOW_Y * s
+            shadow_alpha = 0.4 / s
+
+            # Shadow position offset
+            shadow_x = f"({x_expr[1:-1]})+{shadow_offset}"
+            shadow_y = f"({y_expr[1:-1]})+{shadow_y_offset}"
+
+            layers += (
+                f",drawtext=text='{text}'"
+                f":font='{font}'"
+                f":fontsize={size}"
+                f":fontcolor={TextStyle.SHADOW_COLOR}"
+                f":x='{shadow_x}'"
+                f":y='{shadow_y}'"
+                f":alpha='({alpha_expr[1:-1]})*{shadow_alpha}'"
+                f":enable='between(t,{start:.3f},{end:.3f})'"
+            )
+
+    # Layer 3: Text outline/border for contrast
+    layers += (
+        f",drawtext=text='{text}'"
+        f":font='{font}'"
+        f":fontsize={size}"
+        f":fontcolor={color}"
+        f":borderw={TextStyle.BORDER_WIDTH}"
+        f":bordercolor={TextStyle.BORDER_COLOR}"
+        f":x={x_expr}"
+        f":y={y_expr}"
+        f":alpha={alpha_expr}"
+        f":enable='between(t,{start:.3f},{end:.3f})'"
+    )
+
+    # Layer 4: Main text (clean, on top)
+    layers += (
+        f",drawtext=text='{text}'"
+        f":font='{font}'"
+        f":fontsize={size}"
+        f":fontcolor={color}"
+        f":x={x_expr}"
+        f":y={y_expr}"
+        f":alpha={alpha_expr}"
+        f":enable='between(t,{start:.3f},{end:.3f})'"
+    )
+
+    return layers
+
+
+def _get_pro_animation_expressions(
+    animation: str,
+    start: float,
+    end: float,
+    fade_in: float,
+    fade_out: float,
+    y_pos: float,
+) -> tuple:
+    """
+    Return professional (alpha_expr, x_expr, y_expr) with smooth easing.
+
+    Animation types:
+    - fade_in: Smooth fade with sine easing
+    - slide_up: Slide from below with bounce easing
+    - slide_down: Slide from above
+    - zoom_in: Scale-like effect with position
+    - pop: Bouncy entrance
+    - typewriter: Quick reveal
+    - scale_bounce: Elastic bounce effect
+    """
+    dur = end - start
+    y_center = f"h*{y_pos}"
+
+    # Smooth eased alpha (used by most animations)
+    alpha_eased = _build_eased_alpha(start, end, fade_in, fade_out)
+
+    if animation == "fade_in":
+        return (
+            alpha_eased,
+            "'(w-text_w)/2'",
+            f"'{y_center}'",
+        )
+
+    elif animation == "slide_up":
+        # Slide up with overshoot then settle (bounce easing)
+        slide_dist = 100
+        settle_time = min(0.5, dur * 0.25)
+        return (
+            alpha_eased,
+            "'(w-text_w)/2'",
+            (
+                f"'{y_center}+{slide_dist}"
+                f"*(1-min(1,(t-{start:.3f})/{settle_time:.3f}))"
+                f"*(1+0.15*sin((t-{start:.3f})*12)*exp(-4*(t-{start:.3f})))'"
+            ),
+        )
+
+    elif animation == "slide_down":
+        slide_dist = 80
+        settle_time = min(0.4, dur * 0.2)
+        return (
+            alpha_eased,
+            "'(w-text_w)/2'",
+            (
+                f"'{y_center}-{slide_dist}"
+                f"*(1-min(1,(t-{start:.3f})/{settle_time:.3f}))'"
+            ),
+        )
+
+    elif animation == "zoom_in":
+        # Simulate zoom by moving from slightly above and scaling feel
+        return (
+            alpha_eased,
+            "'(w-text_w)/2'",
+            (
+                f"'{y_center}-25*exp(-6*(t-{start:.3f}))'"
+            ),
+        )
+
+    elif animation == "pop":
+        # Bouncy pop entrance with elastic overshoot
+        return (
+            alpha_eased,
+            "'(w-text_w)/2'",
+            (
+                f"'{y_center}-50"
+                f"*exp(-8*(t-{start:.3f}))"
+                f"*cos(18*(t-{start:.3f}))'"
+            ),
+        )
+
+    elif animation == "scale_bounce":
+        # Elastic bounce (simulated via Y movement)
+        return (
+            alpha_eased,
+            "'(w-text_w)/2'",
+            (
+                f"'{y_center}+30*sin(15*(t-{start:.3f}))*exp(-5*(t-{start:.3f}))'"
+            ),
+        )
+
+    elif animation == "typewriter":
+        # Quick snap-in appearance
+        snap_time = min(0.1, dur * 0.05)
+        alpha_snap = (
+            f"'if(lt(t,{start + snap_time:.3f}),"
+            f"(t-{start:.3f})/{snap_time:.3f},"
+            f"if(lt(t,{end - fade_out:.3f}),1,"
+            f"({end:.3f}-t)/{fade_out:.3f}))'"
+        )
+        return (
+            alpha_snap,
+            "'(w-text_w)/2'",
+            f"'{y_center}'",
+        )
+
+    elif animation == "shake":
+        # Entrance with small shake
+        return (
+            alpha_eased,
+            (
+                f"'(w-text_w)/2+8*sin(25*(t-{start:.3f}))*exp(-6*(t-{start:.3f}))'"
+            ),
+            f"'{y_center}'",
+        )
+
+    elif animation == "wave":
+        # Gentle wave motion
+        return (
+            alpha_eased,
+            "'(w-text_w)/2'",
+            (
+                f"'{y_center}+10*sin(4*(t-{start:.3f}))'"
+            ),
+        )
+
+    else:
+        # Default: simple fade
+        return (
+            alpha_eased,
+            "'(w-text_w)/2'",
+            f"'{y_center}'",
+        )
 
 
 # ─────────────────────────────────────────────────────────────
