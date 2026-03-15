@@ -1,0 +1,203 @@
+# 🎬 AI Reel Generator
+
+> Generate viral short-form video reels automatically using **Google Gemini + LangGraph + Tavily + FFmpeg**
+
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://python.org)
+[![LangGraph](https://img.shields.io/badge/LangGraph-0.2+-orange.svg)](https://langchain-ai.github.io/langgraph/)
+[![Gemini](https://img.shields.io/badge/Gemini-3.1_Flash_Lite-green.svg)](https://ai.google.dev/)
+
+---
+
+## Architecture
+
+```
+Topic Input
+    │
+    ▼
+┌─────────────────────────────────────────────────┐
+│              LangGraph Pipeline                  │
+│                                                 │
+│  [research] ──► [script] ──► [tts]             │
+│  Tavily         Gemini       Gemini TTS         │
+│                                │                │
+│              [video_search] ◄──┘                │
+│              Pexels API                         │
+│                   │                             │
+│              [subtitle] ──► [ffmpeg] ──► [done] │
+│              SRT file        FFmpeg              │
+└─────────────────────────────────────────────────┘
+    │
+    ▼
+output/reel_topic_name.mp4  (1080×1920, 9:16)
+```
+
+---
+
+## Quick Start
+
+### 1. Install dependencies
+
+```bash
+# Install FFmpeg (required)
+sudo apt install ffmpeg          # Ubuntu/Debian
+brew install ffmpeg              # macOS
+
+# Install uv (https://docs.astral.sh/uv/)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Create env + install deps from pyproject.toml
+uv sync
+```
+
+### 2. Configure API keys
+
+```bash
+cp .env.example .env
+# Edit .env and fill in your keys
+```
+
+Required keys:
+| Key | Where to get |
+|-----|-------------|
+| `GOOGLE_API_KEY` | https://aistudio.google.com/app/apikey |
+| `TAVILY_API_KEY` | https://tavily.com (free tier available) |
+| `PEXELS_API_KEY` | https://www.pexels.com/api/ (free) |
+
+Optional model settings (already set in `.env.example` defaults):
+- `GEMINI_MODEL=gemini-3.1-flash-lite-preview`
+- `GEMINI_TTS_MODEL=gemini-2.5-flash-preview-tts`
+- `GEMINI_STT_MODEL=gemini-2.5-flash-preview`
+
+### 3. Generate your first reel
+
+```bash
+# CLI
+uv run main.py generate --topic "How AI will replace jobs" --style viral --duration 30
+
+# Different styles
+uv run main.py generate --topic "5 Python tricks" --style educational --duration 45
+uv run main.py generate --topic "My startup failure story" --style storytelling --duration 60
+```
+
+---
+
+## API Server
+
+```bash
+# Start the server
+uv run main.py serve
+
+# Or with uvicorn directly
+uv run uvicorn api:app --reload --port 8000
+```
+
+### Endpoints
+
+```
+POST /generate          Start a reel generation job
+GET  /status/{job_id}   Poll job progress
+GET  /download/{job_id} Download finished reel
+GET  /script/{job_id}   Get script, caption, hashtags
+GET  /jobs              List all jobs
+GET  /health            Health check
+```
+
+### Example API call
+
+```bash
+# Start job
+curl -X POST http://localhost:8000/generate \
+  -H "Content-Type: application/json" \
+  -d '{"topic": "AI replacing designers", "style": "viral", "duration": 30}'
+
+# → {"job_id": "a1b2c3d4", "status": "pending", ...}
+
+# Poll status
+curl http://localhost:8000/status/a1b2c3d4
+
+# Download reel
+curl -O http://localhost:8000/download/a1b2c3d4
+```
+
+---
+
+## Advanced: Director Agent
+
+Use the multi-agent version that self-critiques and improves scripts:
+
+```python
+from agents import run_director_agent
+
+result = run_director_agent(
+    topic="How AI is replacing graphic designers",
+    style="viral",
+    duration=30,
+)
+print(result)
+# {
+#   "hook": "Your design job is already obsolete.",
+#   "script": "Midjourney just crossed 100 million users...",
+#   "caption": "The creative industry will never be the same.",
+#   "hashtags": ["AIart", "DesignersOfInstagram", "fyp", ...],
+#   "cta": "Follow before this blows up",
+#   "video_query": "futuristic digital art creation"
+# }
+```
+
+---
+
+## Reel Styles
+
+| Style | Best for | Hook type |
+|-------|----------|-----------|
+| `viral` | Social media growth | Shock / controversy |
+| `educational` | Authority building | Surprising fact |
+| `storytelling` | Personal brand | Emotional tension |
+
+---
+
+## Docker
+
+```bash
+docker build -t ai-reel-generator .
+docker run -p 8000:8000 --env-file .env ai-reel-generator
+```
+
+---
+
+## Project Structure
+
+```
+ai_reel_generator/
+├── main.py          ← CLI entry point
+├── api.py           ← FastAPI REST API
+├── graph.py         ← LangGraph pipeline
+├── nodes.py         ← Individual pipeline nodes
+├── agents.py        ← Multi-agent Director
+├── state.py         ← Shared state schema
+├── requirements.txt
+├── Dockerfile
+├── .env.example
+└── output/          ← Generated reels
+```
+
+---
+
+## SaaS Extension Ideas
+
+- **Blog → Reel**: Paste a URL, auto-generate reel from article
+- **Tweet → Reel**: Turn viral tweets into video content
+- **Auto-posting**: Schedule reels to Instagram/TikTok via API
+- **Batch generation**: Generate 30 reels in one night
+- **A/B testing**: Generate 3 variations, post the best-performing one
+
+---
+
+## Upgrade Path
+
+| Feature | Free | Premium |
+|---------|------|---------|
+| TTS Voice | Gemini TTS | Custom voice pipeline |
+| Stock Video | Pexels API | Shutterstock / custom |
+| Subtitles | SRT file | Whisper auto-sync |
+| Posting | Manual | Instagram/TikTok API |
