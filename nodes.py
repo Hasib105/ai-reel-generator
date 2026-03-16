@@ -356,7 +356,7 @@ def _build_background_motion_filter(width: int, height: int, motion_style: str, 
 
 def _fit_caption_text(text: str, max_chars: int = 26, max_lines: int = 2) -> str:
     """Wrap subtitle/hook text so it fits a vertical frame without overflowing."""
-    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    clean = _repair_subtitle_spacing(text)
     if not clean:
         return ""
 
@@ -386,6 +386,27 @@ def _fit_caption_text(text: str, max_chars: int = 26, max_lines: int = 2) -> str
         lines = head + [last]
 
     return "\n".join(lines)
+
+
+def _repair_subtitle_spacing(text: str) -> str:
+    """Repair common glued-word subtitle artifacts before wrapping text."""
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if not clean:
+        return ""
+
+    # Conservative fixes for frequent ASR/LLM glue issues.
+    replacements = [
+        (r"\bisnow(?=[a-z])", "is now "),
+        (r"\btoget\b", "to get"),
+        (r"\btoget(?=[a-z])", "to get "),
+        (r"\bajob\b", "a job"),
+        (r"\bajob(?=[a-z])", "a job "),
+        (r"\bevryone\b", "everyone"),
+    ]
+    for pattern, replacement in replacements:
+        clean = re.sub(pattern, replacement, clean, flags=re.IGNORECASE)
+
+    return re.sub(r"\s+", " ", clean).strip()
 
 
 # ─────────────────────────────────────────────────────────────
