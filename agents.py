@@ -140,7 +140,7 @@ Rules for great reels:
     return graph.compile()
 
 
-def run_director_agent(topic: str, style: str = "viral", duration: int = 30) -> dict:
+def run_director_agent(topic: str, style: str = "auto", duration: int = 30) -> dict:
     """Run the director agent and return structured script data."""
 
     agent = build_director_agent()
@@ -176,7 +176,7 @@ if __name__ == "__main__":
     print("🤖 Running Director Agent...")
     result = run_director_agent(
         topic="How AI is replacing graphic designers in 2025",
-        style="viral",
+        style="auto",
         duration=30,
     )
     print(json.dumps(result, indent=2))

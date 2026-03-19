@@ -10,8 +10,8 @@ import operator
 
 
 # Valid style options
-VALID_STYLES = ("viral", "educational", "storytelling")
-StyleType = Literal["viral", "educational", "storytelling"]
+VALID_STYLES = ("viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "auto")
+StyleType = Literal["viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "auto"]
 
 
 class ReelState(TypedDict):
@@ -59,7 +59,7 @@ class ReelState(TypedDict):
 
 def create_initial_state(
     topic: str,
-    style: str = "viral",
+    style: str = "auto",
     duration: int = 30,
     language: str = "english",
 ) -> ReelState:
@@ -78,7 +78,7 @@ def create_initial_state(
     # Validate and normalize style
     normalized_style = style.lower().strip()
     if normalized_style not in VALID_STYLES:
-        normalized_style = "viral"
+        normalized_style = "auto"  # Default to auto so AI suggests it
 
     # Clamp duration to valid range
     clamped_duration = max(15, min(60, duration))

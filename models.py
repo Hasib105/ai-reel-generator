@@ -1,0 +1,19 @@
+from pydantic import BaseModel, Field
+
+class ReelSegment(BaseModel):
+    text: str = Field(description="Short text shown ON SCREEN (max 6 words, clearly readable with natural spacing, no squished words, punchy, like a subtitle)")
+    voiceover: str = Field(description="What the narrator says during this segment (can be longer than text)")
+    duration: float = Field(description="Duration in seconds (e.g. 3.0)")
+    animation: str = Field(description="One of: fade_in, slide_up, slide_down, zoom_in, pop, scale_bounce, shake, wave, typewriter")
+    delay_before: float = Field(description="Delay before segment starts in seconds (e.g. 0.0)")
+
+class ScriptOutput(BaseModel):
+    suggested_style: str = Field(description="The chosen reel style (e.g. viral, educational, news, etc) depending on the topic.")
+    hook: str = Field(description="First 3-second grabber sentence (max 10 words, must stop the scroll)")
+    script: str = Field(description="Full voiceover script (spoken naturally)")
+    segments: list[ReelSegment] = Field(description="Sequence of visual segments matching the script exactly.")
+    caption: str = Field(description="Instagram caption (1-2 sentences, engaging)")
+    hashtags: list[str] = Field(description="List of exactly 8-10 engaging hashtags")
+    cta: str = Field(description="Call-to-action line (e.g. Follow for more, Comment below, etc.)")
+    video_query: str = Field(description="3-word Pexels search query for background video (e.g. 'technology future city')")
+    motion_style: str = Field(description="One of: cinematic_drift, punch_zoom, smooth_parallax, energetic_sway, static_lock")

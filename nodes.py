@@ -105,6 +105,8 @@ def research_node(state: ReelState) -> ReelState:
 # 2. SCRIPT NODE  (Gemini)
 # ─────────────────────────────────────────────────────────────
 
+from models import ScriptOutput
+
 def script_node(state: ReelState) -> ReelState:
     """Use Gemini to generate hook, script, structured segments with timing + animations."""
     console.print("[bold cyan]✍️  Generating script with Gemini...[/bold cyan]")
@@ -115,8 +117,13 @@ def script_node(state: ReelState) -> ReelState:
         "educational": "Teach clearly, use simple language, add surprising facts.",
         "viral":       "Make it shocking, emotional, create FOMO, be bold.",
         "storytelling": "Tell a mini story with tension and resolution.",
+        "cinematic":    "Make it feel like a movie trailer. Dramatic pauses, evocative words.",
+        "news":         "Report it like a breaking news segment. Fast-paced, factual, urgent.",
+        "comedy":       "Make it funny, lighthearted, and engaging. Use humor and wit.",
+        "motivational": "Inspire the viewer. Use strong, empowering, and uplifting language.",
+        "auto":         "Analyze the topic and choose the absolute best style (e.g. viral, educational).",
     }
-    style_hint = style_instructions.get(state.get("style", "viral"), "")
+    style_hint = style_instructions.get(state.get("style", "auto"), style_instructions["auto"])
     duration = state.get('duration', 30)
 
     prompt = f"""
@@ -129,33 +136,6 @@ TASK: Create a {duration}-second reel with PRECISE scene-by-scene timing.
 Style: {state.get('style', 'viral')} — {style_hint}
 Language: {state.get('language', 'English')}
 
-OUTPUT FORMAT — respond ONLY with valid JSON, no markdown fences:
-{{
-  "hook": "First 3-second grabber sentence (max 10 words, must stop the scroll)",
-  "script": "Full voiceover script (spoken naturally, ~{duration * 2} words)",
-  "segments": [
-    {{
-      "text": "Short text shown ON SCREEN (max 6 words, punchy, like a subtitle)",
-      "voiceover": "What the narrator says during this segment (can be longer than text)",
-      "duration": 3.0,
-      "animation": "fade_in",
-      "delay_before": 0.0
-    }},
-    {{
-      "text": "Next screen text",
-      "voiceover": "Narrator continues here",
-      "duration": 3.5,
-      "animation": "slide_up",
-      "delay_before": 0.3
-    }}
-  ],
-  "caption": "Instagram caption (1-2 sentences, engaging)",
-  "hashtags": ["hashtag1", "hashtag2", "hashtag3", "hashtag4", "hashtag5"],
-  "cta": "Call-to-action line (e.g. Follow for more, Comment below, etc.)",
-  "video_query": "3-word Pexels search query for background video (e.g. 'technology future city')",
-  "motion_style": "One of: cinematic_drift | punch_zoom | smooth_parallax | energetic_sway | static_lock"
-}}
-
 CRITICAL RULES FOR SEGMENTS:
 1. The FIRST segment is always the hook (duration ~3 seconds, animation "zoom_in" or "pop")
 2. The LAST segment should be the CTA (animation "fade_in")
@@ -167,7 +147,8 @@ CRITICAL RULES FOR SEGMENTS:
    - Example for "5 AI tools": 5 separate segments, one per tool
    - Each item segment text should be just the item name/phrase (max 6 words)
 7. delay_before adds a visual gap/breathing room between segments (0.0 to 0.5 seconds)
-8. text = what appears on screen (SHORT, max 6 words, impactful)
+8. text = what appears on screen. Keep sentences structurally whole, DO NOT combine words together.
+   Ensure words are appropriately separated by spaces.
 9. voiceover = what narrator says (can be longer, natural speech)
 
 ANIMATION OPTIONS (choose per segment to create variety):
@@ -186,8 +167,6 @@ VARIETY RULE: Do NOT use the same animation for all segments. Mix at least 3-4 d
 Additional rules:
 - Hook must create instant curiosity or shock
 - Script (voiceover combined) must be conversational, not robotic
-- Include exactly 8-10 hashtags
-- video_query must be visual and cinematic
 - Choose motion_style that best matches topic energy:
     - cinematic_drift: premium, emotional, calm authority
     - punch_zoom: intense, dramatic, high tension reveals
@@ -196,15 +175,25 @@ Additional rules:
     - static_lock: only when topic is very serious/minimal
 """
 
-    response = client.models.generate_content(model=settings.gemini_model, contents=prompt)
+    response = client.models.generate_content(
+        model=settings.gemini_model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ScriptOutput,
+        ),
+    )
     raw = (response.text or "").strip()
 
-    # Clean JSON from possible markdown wrapping
-    raw = re.sub(r"^```json\s*", "", raw)
-    raw = re.sub(r"^```\s*", "", raw)
-    raw = re.sub(r"\s*```$", "", raw)
-
-    data = json.loads(raw)
+    # Parse JSON directly
+    try:
+        if hasattr(response, "parsed") and response.parsed:
+            data = response.parsed.model_dump()
+        else:
+            data = json.loads(raw)
+    except Exception:
+        console.print("[yellow]⚠ Failed to parse JSON, falling back...[/yellow]")
+        data = {"hook": "", "script": "", "segments": []}
 
     # Extract segments and validate/fix them
     segments = data.get("segments", [])
@@ -213,7 +202,10 @@ Additional rules:
     # Build legacy subtitles from segments for SRT compatibility
     subtitles = _segments_to_subtitles(segments)
 
-    console.print(f"[green]✓ Hook: {data['hook'][:60]}...[/green]")
+    chosen_style = data.get("suggested_style", state.get("style", "viral"))
+
+    console.print(f"[green]✓ Hook: {data.get('hook', '')[:60]}...[/green]")
+    console.print(f"[green]✓ Style chosen: {chosen_style}[/green]")
     console.print(f"[green]✓ Generated {len(segments)} scene segments[/green]")
 
     for i, seg in enumerate(segments):
@@ -224,11 +216,12 @@ Additional rules:
 
     return {
         **state,
-        "hook": data["hook"],
-        "script": data["script"],
+        "style": chosen_style,
+        "hook": data.get("hook", ""),
+        "script": data.get("script", ""),
         "segments": segments,
         "subtitles": subtitles,
-        "caption": data["caption"],
+        "caption": data.get("caption", ""),
         "hashtags": data.get("hashtags", []),
         "cta": data.get("cta", "Follow for more!"),
         "video_query": data.get("video_query", state["topic"]),
@@ -315,6 +308,10 @@ def _pick_motion_style(state: ReelState) -> str:
         "educational": "smooth_parallax",
         "viral": "energetic_sway",
         "storytelling": "cinematic_drift",
+        "cinematic": "cinematic_drift",
+        "news": "punch_zoom",
+        "comedy": "energetic_sway",
+        "motivational": "smooth_parallax",
     }
     return fallback_by_style.get((state.get("style") or "").lower(), "cinematic_drift")
 
@@ -350,7 +347,8 @@ def _build_background_motion_filter(width: int, height: int, motion_style: str, 
         f":'ceil(ih*max({width}/iw\\,{height}/ih)*{zoom}/2)*2',"
         f"crop={width}:{height}:"
         f"x='(in_w-out_w)/2+{pan_x}*sin(t*{s2:.2f})':"
-        f"y='(in_h-out_h)/2+{pan_y}*sin(t*{s1:.2f})'"
+        f"y='(in_h-out_h)/2+{pan_y}*sin(t*{s1:.2f})',"
+        f"gblur=sigma=5"
     )
 
 
@@ -394,19 +392,7 @@ def _repair_subtitle_spacing(text: str) -> str:
     if not clean:
         return ""
 
-    # Conservative fixes for frequent ASR/LLM glue issues.
-    replacements = [
-        (r"\bisnow(?=[a-z])", "is now "),
-        (r"\btoget\b", "to get"),
-        (r"\btoget(?=[a-z])", "to get "),
-        (r"\bajob\b", "a job"),
-        (r"\bajob(?=[a-z])", "a job "),
-        (r"\bevryone\b", "everyone"),
-    ]
-    for pattern, replacement in replacements:
-        clean = re.sub(pattern, replacement, clean, flags=re.IGNORECASE)
-
-    return re.sub(r"\s+", " ", clean).strip()
+    return clean
 
 
 # ─────────────────────────────────────────────────────────────
@@ -858,7 +844,6 @@ def _escape_drawtext(text: str) -> str:
         .replace(":", r"\:")
         .replace("'", r"\'")
         .replace("%", r"\%")
-        .replace("\n", r"\n")
     )
 
 
