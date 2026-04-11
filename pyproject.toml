@@ -25,5 +25,11 @@ dependencies = [
   "typer>=0.15.0",
 ]
 
+[project.optional-dependencies]
+motion = [
+  "moviepy>=2.1.1",
+  "ffmpeg-python>=0.2.0",
+]
+
 [tool.uv]
 package = false

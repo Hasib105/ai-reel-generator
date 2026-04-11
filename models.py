@@ -17,3 +17,4 @@ class ScriptOutput(BaseModel):
     cta: str = Field(description="Call-to-action line (e.g. Follow for more, Comment below, etc.)")
     video_query: str = Field(description="3-word Pexels search query for background video (e.g. 'technology future city')")
     motion_style: str = Field(description="One of: cinematic_drift, punch_zoom, smooth_parallax, energetic_sway, static_lock")
+    background_style: str = Field(description="One of: neural_grid, floating_cards, code_stream, news_wall, cinematic_glow, playful_shapes, minimal_mesh")

@@ -12,7 +12,9 @@ pydub>=0.25.1
 
 # Video Processing
 imageio-ffmpeg>=0.5.1
-# ffmpeg-python>=0.2.0  # Install separately: apt install ffmpeg
+# Optional hybrid motion stack
+# moviepy>=2.1.1
+# ffmpeg-python>=0.2.0
 
 # API & Web
 fastapi>=0.115.0

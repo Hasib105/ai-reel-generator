@@ -1,6 +1,6 @@
 # 🎬 AI Reel Generator
 
-> Generate viral short-form video reels automatically using **Google Gemini + LangGraph + Tavily + FFmpeg**
+> Generate AI educational reels using **Google Gemini + LangGraph + MoviePy + FFmpeg**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://python.org)
 [![LangGraph](https://img.shields.io/badge/LangGraph-0.2+-orange.svg)](https://langchain-ai.github.io/langgraph/)
@@ -20,11 +20,11 @@ Topic Input
 │  [research] ──► [script] ──► [tts]             │
 │  Tavily         Gemini       Gemini TTS         │
 │                                │                │
-│              [video_search] ◄──┘                │
-│              Pexels API                         │
+│            [motion_background] ◄──┘            │
+│             Local FFmpeg graphics              │
 │                   │                             │
-│              [subtitle] ──► [ffmpeg] ──► [done] │
-│              SRT file        FFmpeg              │
+│              [subtitle] ──► [render] ──► [done] │
+│              SRT file      MoviePy + FFmpeg      │
 └─────────────────────────────────────────────────┘
     │
     ▼
@@ -47,6 +47,9 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # Create env + install deps from pyproject.toml
 uv sync
+
+# Optional: install MoviePy for the full motion-graphics renderer
+uv sync --extra motion
 ```
 
 ### 2. Configure API keys
@@ -60,8 +63,7 @@ Required keys:
 | Key | Where to get |
 |-----|-------------|
 | `GOOGLE_API_KEY` | https://aistudio.google.com/app/apikey |
-| `TAVILY_API_KEY` | https://tavily.com (free tier available) |
-| `PEXELS_API_KEY` | https://www.pexels.com/api/ (free) |
+| `TAVILY_API_KEY` | https://tavily.com (optional, free tier available) |
 
 Optional model settings (already set in `.env.example` defaults):
 - `GEMINI_MODEL=gemini-3.1-flash-lite-preview`
@@ -73,6 +75,9 @@ Optional model settings (already set in `.env.example` defaults):
 ```bash
 # CLI
 uv run main.py generate --topic "How AI will replace jobs" --style viral --duration 30
+
+# Force the full hybrid renderer
+uv run main.py generate --topic "Top 5 AI tools for designers" --style educational --duration 30 --renderer hybrid
 
 # Different styles
 uv run main.py generate --topic "5 Python tricks" --style educational --duration 45
@@ -173,6 +178,7 @@ ai_reel_generator/
 ├── api.py           ← FastAPI REST API
 ├── graph.py         ← LangGraph pipeline
 ├── nodes.py         ← Individual pipeline nodes
+├── motion_graphics.py ← MoviePy + FFmpeg renderer
 ├── agents.py        ← Multi-agent Director
 ├── state.py         ← Shared state schema
 ├── requirements.txt
@@ -180,6 +186,31 @@ ai_reel_generator/
 ├── .env.example
 └── output/          ← Generated reels
 ```
+
+---
+
+## Render Modes
+
+The render stage supports three modes:
+
+| Mode | What it does |
+|------|--------------|
+| `auto` | Try `MoviePy + FFmpeg`, then fall back to FFmpeg-only if MoviePy is missing |
+| `hybrid` | Require the local motion-graphics renderer and fail if `moviepy` is not installed |
+| `ffmpeg` | Use the legacy FFmpeg-only composition path |
+
+Set it with `--renderer hybrid` on the CLI, send `"renderer": "hybrid"` to the API, or set `REEL_RENDERER=hybrid` in `.env`.
+
+---
+
+## Visual Style
+
+The default educational template now uses:
+
+- A locally generated abstract motion background instead of stock video
+- An animated topic/title intro in the first few seconds
+- Minimal subtitles centered near the bottom
+- Voice-first pacing for explainer reels
 
 ---
 
@@ -198,6 +229,6 @@ ai_reel_generator/
 | Feature | Free | Premium |
 |---------|------|---------|
 | TTS Voice | Gemini TTS | Custom voice pipeline |
-| Stock Video | Pexels API | Shutterstock / custom |
-| Subtitles | SRT file | Whisper auto-sync |
+| Background | Local motion graphics | Custom design system |
+| Subtitles | Minimal SRT styling | Whisper auto-sync |
 | Posting | Manual | Instagram/TikTok API |

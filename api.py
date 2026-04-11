@@ -13,6 +13,7 @@ import os
 import uuid
 import asyncio
 import threading
+import importlib.util
 from pathlib import Path
 from typing import Optional
 from datetime import datetime, timezone, timedelta
@@ -26,7 +27,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from graph import reel_graph
-from state import ReelState, create_initial_state, VALID_STYLES
+from state import ReelState, create_initial_state, VALID_RENDERERS, VALID_STYLES
 from nodes import _resolve_ffmpeg_executable
 
 app = FastAPI(
@@ -59,6 +60,8 @@ class ReelRequest(BaseModel):
     style: str = Field("viral", example="viral")          # viral | educational | storytelling
     duration: int = Field(30, ge=15, le=60, example=30)   # seconds
     language: str = Field("english", example="english")
+    renderer: str = Field(os.getenv("REEL_RENDERER", "auto"), example="auto")
+    audio_enabled: bool = Field(True, example=True)
 
     @field_validator("style")
     @classmethod
@@ -68,6 +71,14 @@ class ReelRequest(BaseModel):
             raise ValueError(f"style must be one of: {', '.join(VALID_STYLES)}")
         return normalized
 
+    @field_validator("renderer")
+    @classmethod
+    def validate_renderer(cls, v: str) -> str:
+        normalized = v.lower().strip()
+        if normalized not in VALID_RENDERERS:
+            raise ValueError(f"renderer must be one of: {', '.join(VALID_RENDERERS)}")
+        return normalized
+
 class JobStatus(BaseModel):
     job_id: str
     status: str          # pending | running | done | failed
@@ -75,8 +86,11 @@ class JobStatus(BaseModel):
     created_at: str
     output_path: Optional[str] = None
     thumbnail_path: Optional[str] = None
+    motion_graphics_path: Optional[str] = None
     script_preview: Optional[str] = None
     motion_style: Optional[str] = None
+    render_pipeline: Optional[str] = None
+    audio_enabled: Optional[bool] = None
     caption: Optional[str] = None
     hashtags: Optional[list] = None
     errors: Optional[list] = None
@@ -96,6 +110,8 @@ async def run_pipeline(job_id: str, request: ReelRequest):
         style=request.style,
         duration=request.duration,
         language=request.language,
+        renderer=request.renderer,
+        audio_enabled=request.audio_enabled,
     )
 
     try:
@@ -112,8 +128,11 @@ async def run_pipeline(job_id: str, request: ReelRequest):
                 "current_step": final_state.get("current_step", "unknown"),
                 "output_path": final_state.get("output_path"),
                 "thumbnail_path": final_state.get("thumbnail_path"),
+                "motion_graphics_path": final_state.get("motion_graphics_path"),
                 "script_preview": final_state.get("hook", "") + " " + final_state.get("script", "")[:150],
                 "motion_style": final_state.get("motion_style"),
+                "render_pipeline": final_state.get("render_pipeline"),
+                "audio_enabled": final_state.get("audio_enabled", True),
                 "caption": final_state.get("caption"),
                 "hashtags": final_state.get("hashtags"),
                 "errors": final_state.get("errors", []),
@@ -140,8 +159,9 @@ async def health():
         "status": "ok",
         "gemini_key": bool(os.getenv("GOOGLE_API_KEY")),
         "tavily_key": bool(os.getenv("TAVILY_API_KEY")),
-        "pexels_key": bool(os.getenv("PEXELS_API_KEY")),
         "ffmpeg_available": bool(ffmpeg_path),
+        "moviepy_available": importlib.util.find_spec("moviepy") is not None,
+        "default_renderer": os.getenv("REEL_RENDERER", "auto"),
     }
 
 
@@ -159,6 +179,9 @@ async def generate_reel(request: ReelRequest, background_tasks: BackgroundTasks)
             "topic": request.topic,
             "output_path": None,
             "thumbnail_path": None,
+            "motion_graphics_path": None,
+            "render_pipeline": request.renderer,
+            "audio_enabled": request.audio_enabled,
             "errors": [],
         }
 
@@ -182,8 +205,11 @@ async def get_status(job_id: str):
             created_at=job["created_at"],
             output_path=job.get("output_path"),
             thumbnail_path=job.get("thumbnail_path"),
+            motion_graphics_path=job.get("motion_graphics_path"),
             script_preview=job.get("script_preview"),
             motion_style=job.get("motion_style"),
+            render_pipeline=job.get("render_pipeline"),
+            audio_enabled=job.get("audio_enabled"),
             caption=job.get("caption"),
             hashtags=job.get("hashtags"),
             errors=job.get("errors"),
@@ -263,7 +289,7 @@ async def delete_job(job_id: str):
             raise HTTPException(status_code=400, detail="Cannot delete a running job")
 
         # Optionally delete associated files
-        for path_key in ("output_path", "thumbnail_path"):
+        for path_key in ("output_path", "thumbnail_path", "motion_graphics_path"):
             path = job.get(path_key)
             if path and Path(path).exists():
                 try:
@@ -298,7 +324,7 @@ async def cleanup_jobs():
         for job_id in to_remove:
             job = jobs[job_id]
             # Clean up files
-            for path_key in ("output_path", "thumbnail_path"):
+            for path_key in ("output_path", "thumbnail_path", "motion_graphics_path"):
                 path = job.get(path_key)
                 if path and Path(path).exists():
                     try:

@@ -28,12 +28,14 @@ def generate(
     style: str = typer.Option("viral", "--style", "-s", help="viral | educational | storytelling"),
     duration: int = typer.Option(30, "--duration", "-d", help="Duration in seconds (15-60)"),
     language: str = typer.Option("english", "--language", "-l", help="Language for TTS"),
+    renderer: str = typer.Option(os.getenv("REEL_RENDERER", "auto"), "--renderer", "-r", help="auto | hybrid | ffmpeg"),
+    skip_audio: bool = typer.Option(False, "--skip-audio", help="Render without narration audio"),
     no_video: bool = typer.Option(False, "--no-video", help="Skip video download (script only)"),
 ):
     """🎬 Generate an AI-powered short-form video reel."""
 
     from graph import reel_graph
-    from state import create_initial_state, VALID_STYLES
+    from state import create_initial_state, VALID_RENDERERS, VALID_STYLES
 
     console.print(Panel.fit(
         f"[bold magenta]🚀 AI Reel Generator[/bold magenta]\n"
@@ -60,11 +62,17 @@ def generate(
         console.print(f"[red]✗ Invalid style '{style}'. Must be one of: {', '.join(VALID_STYLES)}[/red]")
         raise typer.Exit(1)
 
+    if renderer.lower() not in VALID_RENDERERS:
+        console.print(f"[red]✗ Invalid renderer '{renderer}'. Must be one of: {', '.join(VALID_RENDERERS)}[/red]")
+        raise typer.Exit(1)
+
     initial_state = create_initial_state(
         topic=topic,
         style=style,
         duration=duration,
         language=language,
+        renderer=renderer,
+        audio_enabled=not skip_audio,
     )
 
     # Run the pipeline
@@ -80,6 +88,8 @@ def generate(
     table.add_row("[bold]Script[/bold]", final.get('script', 'N/A')[:100] + "...")
     table.add_row("[bold]CTA[/bold]",    f"[yellow]{final.get('cta', 'N/A')}[/yellow]")
     table.add_row("[bold]Motion[/bold]", f"[magenta]{final.get('motion_style', 'auto')}[/magenta]")
+    table.add_row("[bold]Renderer[/bold]", f"[green]{final.get('render_pipeline', 'unknown')}[/green]")
+    table.add_row("[bold]Audio[/bold]", "on" if final.get("audio_enabled", True) else "off")
     table.add_row("[bold]Caption[/bold]", final.get('caption', 'N/A'))
     table.add_row("[bold]Hashtags[/bold]", " ".join([f"#{h}" for h in final.get('hashtags', [])]))
     console.print(table)

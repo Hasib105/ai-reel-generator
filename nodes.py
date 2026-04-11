@@ -5,7 +5,7 @@ Each function is a node in the graph:
   1. research_node       → Tavily search for topic context
   2. script_node         → Gemini generates hook/script/captions
     3. tts_node            → Gemini TTS converts script to voice
-  4. video_search_node   → Pexels API fetches stock video
+  4. video_search_node   → Local FFmpeg motion background generation
   5. subtitle_node       → Generates SRT subtitle file
   6. ffmpeg_node         → Merges everything into a final reel
   7. thumbnail_node      → Extracts thumbnail frame
@@ -20,6 +20,7 @@ import subprocess
 import wave
 import hashlib
 import textwrap
+import time
 from pathlib import Path
 
 import requests
@@ -29,6 +30,9 @@ from google.genai import types
 from rich.console import Console
 
 from config import settings
+from motion_graphics import (
+    create_motion_background_video,
+)
 from state import ReelState
 
 console = Console()
@@ -173,6 +177,14 @@ Additional rules:
     - smooth_parallax: clean educational explainers
     - energetic_sway: fast, youthful, trend-heavy viral content
     - static_lock: only when topic is very serious/minimal
+- Choose background_style for the LOCAL generated background based on the topic:
+    - neural_grid: AI, machine learning, futuristic explainers
+    - floating_cards: product comparisons, step-by-step explainers, listicles
+    - code_stream: engineering, coding, developer topics
+    - news_wall: current events, updates, headline-driven topics
+    - cinematic_glow: premium storytelling, emotional, dramatic concepts
+    - playful_shapes: simple educational, creator tips, approachable content
+    - minimal_mesh: serious, clean, minimal explainers
 """
 
     response = client.models.generate_content(
@@ -206,6 +218,7 @@ Additional rules:
 
     console.print(f"[green]✓ Hook: {data.get('hook', '')[:60]}...[/green]")
     console.print(f"[green]✓ Style chosen: {chosen_style}[/green]")
+    console.print(f"[green]✓ Background style: {data.get('background_style', 'auto')}[/green]")
     console.print(f"[green]✓ Generated {len(segments)} scene segments[/green]")
 
     for i, seg in enumerate(segments):
@@ -226,6 +239,7 @@ Additional rules:
         "cta": data.get("cta", "Follow for more!"),
         "video_query": data.get("video_query", state["topic"]),
         "motion_style": data.get("motion_style", ""),
+        "background_style": data.get("background_style", ""),
         "current_step": "script_done",
     }
 
@@ -400,49 +414,146 @@ def _repair_subtitle_spacing(text: str) -> str:
 # ─────────────────────────────────────────────────────────────
 
 def tts_node(state: ReelState) -> ReelState:
-    """Convert the script to voice audio (WAV) using Gemini TTS."""
-    console.print("[bold cyan]🎙️  Converting script to voice...[/bold cyan]")
+    """Convert the script to voice audio (WAV) using Gemini TTS and sync segments."""
+    console.print("[bold cyan]🎙️  Converting script to voice (and syncing subtitles)...[/bold cyan]")
+
+    if not state.get("audio_enabled", True):
+        console.print("[yellow]⚠ Audio disabled — skipping TTS and rendering a silent reel[/yellow]")
+        return {
+            **state,
+            "voice_audio_path": None,
+            "current_step": "tts_skipped",
+        }
 
     output_dir = Path(os.getenv("OUTPUT_DIR", "./output"))
     output_dir.mkdir(parents=True, exist_ok=True)
     voice_path = str(output_dir / "voice.wav")
 
-    # Combine hook + script + CTA for the full voiceover
-    full_script = f"{state['hook']}. {state['script']} {state['cta']}"
-
     client = genai.Client(api_key=settings.google_api_key or os.getenv("GOOGLE_API_KEY"))
 
-    try:
-        response = client.models.generate_content(
-            model=settings.gemini_tts_model,
-            contents=full_script,
-            config=types.GenerateContentConfig(
-                response_modalities=["AUDIO"],
-                speech_config=types.SpeechConfig(
-                    voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                            voice_name=settings.gemini_tts_voice,
+    segments = state.get("segments", [])
+    if not segments:
+        # Fallback if no segments are found
+        full_script = f"{state['hook']}. {state['script']} {state['cta']}"
+        try:
+            response = client.models.generate_content(
+                model=settings.gemini_tts_model,
+                contents=full_script,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                voice_name=settings.gemini_tts_voice,
+                            )
                         )
-                    )
+                    ),
                 ),
-            ),
-        )
-    except genai_errors.APIError as e:
-        console.print(f"[red]✗ Gemini TTS failed: {e}[/red]")
-        return {
-            **state,
-            "errors": [f"tts: {str(e)}"],
-            "current_step": "tts_failed",
-        }
+            )
+        except genai_errors.APIError as e:
+            console.print(f"[red]✗ Gemini TTS failed: {e}[/red]")
+            return {**state, "errors": [f"tts: {str(e)}"], "current_step": "tts_failed"}
 
-    audio_bytes = _extract_wav_from_response(response)
-    with open(voice_path, "wb") as f:
-        f.write(audio_bytes)
+        audio_bytes = _extract_wav_from_response(response)
+        with open(voice_path, "wb") as f:
+            f.write(audio_bytes)
 
-    console.print(f"[green]✓ Voice saved → {voice_path}[/green]")
+        console.print(f"[green]✓ Voice saved → {voice_path}[/green]")
+        return {**state, "voice_audio_path": voice_path, "current_step": "tts_done"}
+
+    # Process segment by segment to perfectly sync audio duration with visual duration
+    out_frames = bytearray()
+    sample_rate = settings.gemini_tts_sample_rate
+    channels = 1
+    sampwidth = 2
+    
+    console.print(f"  [dim]Generating audio for {len(segments)} segments to ensure precision sync...[/dim]")
+
+    updated_segments = []
+    
+    for i, seg in enumerate(segments):
+        # Prefer the voiceover field, fallback to on-screen text
+        text_to_speak = seg.get("voiceover", "").strip() or seg.get("text", "").strip()
+        if not text_to_speak:
+            updated_segments.append(seg)
+            continue
+            
+        try:
+            time.sleep(2)
+            for retry in range(3):
+                try:
+                    response = client.models.generate_content(
+                        model=settings.gemini_tts_model,
+                        contents=text_to_speak,
+                        config=types.GenerateContentConfig(
+                            response_modalities=["AUDIO"],
+                            speech_config=types.SpeechConfig(
+                                voice_config=types.VoiceConfig(
+                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                        voice_name=settings.gemini_tts_voice,
+                                    )
+                                )
+                            ),
+                        ),
+                    )
+                    break
+                except genai_errors.APIError as e:
+                    if "429" in str(e) and retry < 2:
+                        console.print(f"  [dim]Rate limit hit. Waiting 60s before retry...[/dim]")
+                        time.sleep(60)
+                    else:
+                        raise e
+            wav_bytes = _extract_wav_from_response(response)
+            
+            with wave.open(io.BytesIO(wav_bytes), "rb") as w:
+                frames = w.readframes(w.getnframes())
+                sr = w.getframerate()
+                sw = w.getsampwidth()
+                ch = w.getnchannels()
+                
+                sample_rate = sr
+                sampwidth = sw
+                channels = ch
+                
+                audio_duration = len(frames) / (sr * sw * ch)
+                
+                delay = float(seg.get("delay_before", 0.0))
+                if delay > 0.0:
+                    silence_frames = int(delay * sr)
+                    silence_bytes_len = silence_frames * sw * ch
+                    out_frames.extend(b'\x00' * silence_bytes_len)
+                
+                # UPDATE DURATION TO EXACT AUDIO LENGTH FOR SYNC
+                seg["duration"] = round(audio_duration, 3)
+                
+                out_frames.extend(frames)
+                updated_segments.append(seg)
+                
+        except Exception as e:
+            console.print(f"[yellow]⚠ Failed to generate TTS for segment {i+1}: {e}[/yellow]")
+            updated_segments.append(seg)
+            continue
+            
+    with wave.open(voice_path, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(sampwidth)
+        w.setframerate(sample_rate)
+        w.writeframes(out_frames)
+
+    total_actual_duration = sum((float(seg.get("delay_before", 0.0)) + float(seg.get("duration", 0.0))) for seg in updated_segments)
+    # Add a small buffer to the total duration to prevent cutoff
+    state_duration = int(total_actual_duration + 1.0) 
+
+    # Re-build subtitles based on correctly sync'd audio times
+    subtitles = _segments_to_subtitles(updated_segments)
+
+    console.print(f"[green]✓ Voice saved & segments synced → {voice_path} ({total_actual_duration:.2f}s)[/green]")
 
     return {
         **state,
+        "segments": updated_segments,
+        "subtitles": subtitles,
+        "duration": state_duration,
         "voice_audio_path": voice_path,
         "current_step": "tts_done",
     }
@@ -497,58 +608,31 @@ def _sample_rate_from_mime_type(mime_type: str | None) -> int:
 
 
 # ─────────────────────────────────────────────────────────────
-# 4. VIDEO SEARCH NODE  (Pexels)
+# 4. BACKGROUND NODE  (Local Motion Graphics)
 # ─────────────────────────────────────────────────────────────
 
 def video_search_node(state: ReelState) -> ReelState:
-    """Download a stock background video from Pexels."""
-    console.print("[bold cyan]🎬 Fetching stock video from Pexels...[/bold cyan]")
+    """Generate a local abstract motion background for educational reels."""
+    console.print("[bold cyan]🎬 Generating local motion-graphics background...[/bold cyan]")
 
     output_dir = Path(os.getenv("OUTPUT_DIR", "./output"))
     output_dir.mkdir(parents=True, exist_ok=True)
     video_path = str(output_dir / "background.mp4")
-
-    pexels_key = os.getenv("PEXELS_API_KEY", "")
-
-    if not pexels_key:
-        # Use a local placeholder if no API key
-        console.print("[yellow]⚠ No Pexels API key — using placeholder background[/yellow]")
-        _create_placeholder_video(video_path)
-        return {**state, "background_video_path": video_path, "current_step": "video_done"}
+    ffmpeg_bin = _resolve_ffmpeg_executable()
 
     try:
-        query = state.get("video_query", state["topic"])
-        headers = {"Authorization": pexels_key}
-        params = {"query": query, "per_page": 5, "orientation": "portrait", "size": "medium"}
-
-        resp = requests.get("https://api.pexels.com/videos/search", headers=headers, params=params, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-
-        videos = data.get("videos", [])
-        if not videos:
-            raise ValueError("No videos found for query")
-
-        # Pick the best vertical video file
-        video_files = videos[0].get("video_files", [])
-        best = next(
-            (f for f in video_files if f.get("quality") in ["hd", "sd"] and f.get("height", 0) >= 720),
-            video_files[0] if video_files else None,
+        if not ffmpeg_bin:
+            raise RuntimeError("FFmpeg executable not found")
+        create_motion_background_video(
+            path=video_path,
+            duration=float(state.get("duration", 30) or 30),
+            ffmpeg_bin=ffmpeg_bin,
+            motion_style=_pick_motion_style(state),
+            background_style=str(state.get("background_style", "") or ""),
         )
-
-        if not best:
-            raise ValueError("No suitable video file found")
-
-        # Download
-        dl = requests.get(best["link"], stream=True, timeout=60)
-        with open(video_path, "wb") as f:
-            for chunk in dl.iter_content(chunk_size=8192):
-                f.write(chunk)
-
-        console.print(f"[green]✓ Background video saved → {video_path}[/green]")
-
+        console.print(f"[green]✓ Motion background saved → {video_path}[/green]")
     except Exception as e:
-        console.print(f"[yellow]⚠ Pexels failed ({e}) — using placeholder[/yellow]")
+        console.print(f"[yellow]⚠ Motion background generation failed ({e}) — using placeholder[/yellow]")
         _create_placeholder_video(video_path)
 
     return {
@@ -661,9 +745,10 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     width  = int(os.getenv("REEL_WIDTH", 1080))
     height = int(os.getenv("REEL_HEIGHT", 1920))
     fps    = int(os.getenv("REEL_FPS", 30))
+    ffmpeg_bin = _resolve_ffmpeg_executable()
+    motion_style = _pick_motion_style(state)
 
     # ── Build FFmpeg filter graph ─────────────────────────────
-    motion_style = _pick_motion_style(state)
     seed_text = f"{state.get('topic', '')}|{state.get('style', '')}|{motion_style}"
     motion_seed = int(hashlib.md5(seed_text.encode("utf-8")).hexdigest()[:8], 16)
 
@@ -696,7 +781,6 @@ def ffmpeg_node(state: ReelState) -> ReelState:
             )
 
     # ── Build command ─────────────────────────────────────────
-    ffmpeg_bin = _resolve_ffmpeg_executable()
     if not ffmpeg_bin:
         msg = (
             "FFmpeg executable not found. Install FFmpeg or add imageio-ffmpeg to the environment."
@@ -704,7 +788,7 @@ def ffmpeg_node(state: ReelState) -> ReelState:
         console.print(f"[red]✗ {msg}[/red]")
         return {
             **state,
-            "errors": [f"ffmpeg: {msg}"],
+            "errors": state.get("errors", []) + [f"ffmpeg: {msg}"],
             "current_step": "ffmpeg_failed",
         }
 
@@ -759,7 +843,7 @@ def ffmpeg_node(state: ReelState) -> ReelState:
         console.print(f"[red]✗ {msg}[/red]")
         return {
             **state,
-            "errors": [f"ffmpeg: {msg}"],
+            "errors": state.get("errors", []) + [f"ffmpeg: {msg}"],
             "current_step": "ffmpeg_failed",
         }
 
@@ -768,7 +852,7 @@ def ffmpeg_node(state: ReelState) -> ReelState:
         console.print(f"[red]✗ FFmpeg error: {error_msg}[/red]")
         return {
             **state,
-            "errors": [f"ffmpeg: {error_msg}"],
+            "errors": state.get("errors", []) + [f"ffmpeg: {error_msg}"],
             "current_step": "ffmpeg_failed",
         }
 
@@ -777,6 +861,7 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     return {
         **state,
         "motion_style": motion_style,
+        "render_pipeline": "ffmpeg",
         "output_path": output_path,
         "current_step": "ffmpeg_done",
     }

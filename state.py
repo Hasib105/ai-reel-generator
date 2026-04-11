@@ -5,13 +5,16 @@ This defines the shared state object that flows through every node
 in the LangGraph pipeline.
 """
 
+import os
 from typing import TypedDict, Optional, List, Annotated, Literal
 import operator
 
 
 # Valid style options
 VALID_STYLES = ("viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "auto")
+VALID_RENDERERS = ("auto", "hybrid", "ffmpeg")
 StyleType = Literal["viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "auto"]
+RendererType = Literal["auto", "hybrid", "ffmpeg"]
 
 
 class ReelState(TypedDict):
@@ -25,6 +28,8 @@ class ReelState(TypedDict):
     style: str                          # "educational" | "viral" | "storytelling"
     duration: int                       # Target seconds (15 / 30 / 60)
     language: str                       # "en" / "bn" / etc.
+    renderer: str                       # Requested renderer: auto | hybrid | ffmpeg
+    audio_enabled: bool                 # Whether to generate/use narration audio
 
     # ── Research (Tavily) ──────────────────────────────────────
     research_results: List[dict]        # Raw Tavily search results
@@ -39,6 +44,7 @@ class ReelState(TypedDict):
     hashtags: List[str]                 # Relevant hashtags
     cta: str                            # Call-to-action line
     motion_style: str                   # AI-selected camera motion style
+    background_style: str               # AI-selected local motion background design
 
     # ── Assets ────────────────────────────────────────────────
     video_query: str                    # Search query for stock video
@@ -50,6 +56,8 @@ class ReelState(TypedDict):
     # ── Output ────────────────────────────────────────────────
     output_path: Optional[str]          # Final reel file path
     thumbnail_path: Optional[str]
+    motion_graphics_path: Optional[str] # Generated motion-graphics asset path
+    render_pipeline: str                # Actual stack used to render the reel
 
     # ── Pipeline control ──────────────────────────────────────
     errors: Annotated[List[str], operator.add]
@@ -62,6 +70,8 @@ def create_initial_state(
     style: str = "auto",
     duration: int = 30,
     language: str = "english",
+    renderer: str = "auto",
+    audio_enabled: bool = True,
 ) -> ReelState:
     """
     Factory function to create a properly initialized ReelState.
@@ -83,11 +93,17 @@ def create_initial_state(
     # Clamp duration to valid range
     clamped_duration = max(15, min(60, duration))
 
+    normalized_renderer = (renderer or os.getenv("REEL_RENDERER", "auto")).lower().strip()
+    if normalized_renderer not in VALID_RENDERERS:
+        normalized_renderer = "auto"
+
     return ReelState(
         topic=topic,
         style=normalized_style,
         duration=clamped_duration,
         language=language.lower().strip(),
+        renderer=normalized_renderer,
+        audio_enabled=audio_enabled,
         research_results=[],
         research_summary="",
         hook="",
@@ -98,6 +114,7 @@ def create_initial_state(
         hashtags=[],
         cta="",
         motion_style="",
+        background_style="",
         video_query="",
         background_video_path=None,
         voice_audio_path=None,
@@ -105,6 +122,8 @@ def create_initial_state(
         srt_path=None,
         output_path=None,
         thumbnail_path=None,
+        motion_graphics_path=None,
+        render_pipeline="pending",
         errors=[],
         current_step="starting",
         completed=False,
