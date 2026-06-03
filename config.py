@@ -89,5 +89,20 @@ class Settings:
     def reel_image_source(self) -> str:
         return os.getenv("REEL_IMAGE_SOURCE", "auto")
 
+    @property
+    def latest_news_query(self) -> str:
+        return os.getenv(
+            "LATEST_NEWS_QUERY",
+            "top latest breaking news today from reliable news outlets",
+        )
+
+    @property
+    def latest_news_country(self) -> str:
+        return os.getenv("LATEST_NEWS_COUNTRY", "")
+
+    @property
+    def latest_news_max_results(self) -> int:
+        return int(os.getenv("LATEST_NEWS_MAX_RESULTS", "10"))
+
 
 settings = Settings()

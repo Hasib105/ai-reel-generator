@@ -35,6 +35,11 @@ class ReelState(TypedDict):
     image_search_query: str             # Optional override for image search
     image_urls: List[str]               # Source image URLs (if fetched)
     image_paths: List[str]              # Downloaded image file paths
+    latest_news: bool                   # Auto-select one current news topic
+    news_query: str                     # Broad query used to discover today's news
+    news_country: str                   # Optional Tavily country filter
+    selected_news_topic: str            # One chosen story/topic for the reel
+    news_sources: List[dict]            # Source stories used to choose the topic
 
     # ── Research (Tavily) ──────────────────────────────────────
     research_results: List[dict]        # Raw Tavily search results
@@ -79,6 +84,9 @@ def create_initial_state(
     audio_enabled: bool = True,
     image_source: str = "auto",
     image_query: str = "",
+    latest_news: bool = False,
+    news_query: str = "",
+    news_country: str = "",
 ) -> ReelState:
     """
     Factory function to create a properly initialized ReelState.
@@ -90,6 +98,9 @@ def create_initial_state(
         language: Language for TTS
         image_source: Background image source (auto | google | tavily | none)
         image_query: Optional override for image search query
+        latest_news: Auto-pick one topic from today's latest news
+        news_query: Broad news discovery query
+        news_country: Optional Tavily country filter
 
     Returns:
         A fully initialized ReelState dictionary
@@ -123,6 +134,11 @@ def create_initial_state(
         image_search_query=image_query,
         image_urls=[],
         image_paths=[],
+        latest_news=latest_news,
+        news_query=(news_query or os.getenv("LATEST_NEWS_QUERY", "")).strip(),
+        news_country=(news_country or os.getenv("LATEST_NEWS_COUNTRY", "")).strip(),
+        selected_news_topic="",
+        news_sources=[],
         research_results=[],
         research_summary="",
         hook="",

@@ -7,7 +7,7 @@ clean motion-graphics reel:
 1. FFmpeg generates a soft animated abstract background locally
 2. FFmpeg renders a transparent animated topic-title overlay
 3. MoviePy assembles background, title overlay, and audio into a draft
-4. FFmpeg adds minimal bottom-centered subtitles and encodes the final reel
+4. FFmpeg encodes the final reel
 """
 
 from __future__ import annotations
@@ -288,9 +288,10 @@ def encode_delivery_copy(
     if state is not None:
         vf_parts.append(build_topic_intro_filter(state))
 
-    subtitle_filter = build_minimal_subtitle_filter(srt_path)
-    if subtitle_filter:
-        vf_parts.append(subtitle_filter)
+    if os.getenv("REEL_BURN_SUBTITLES", "false").lower().strip() in {"1", "true", "yes", "on"}:
+        subtitle_filter = build_minimal_subtitle_filter(srt_path)
+        if subtitle_filter:
+            vf_parts.append(subtitle_filter)
 
     cmd = [ffmpeg_bin, "-y", "-i", draft_path]
     if vf_parts:

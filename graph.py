@@ -3,9 +3,9 @@ graph.py — LangGraph Pipeline for AI Reel Generator
 
 Builds and compiles the state graph:
 
-  [research] → [script] → [tts] → [video_search]
-                                        ↓
-                                      [ffmpeg] → [thumbnail]
+  [news_topic] → [research] → [script] → [tts] → [video_search]
+                                                        ↓
+                                                      [ffmpeg] → [thumbnail]
 
 Uses conditional edges so failures in optional steps
 (research, video_search) don't break the pipeline.
@@ -15,6 +15,7 @@ from langgraph.graph import StateGraph, END
 
 from state import ReelState
 from nodes import (
+    news_topic_node,
     research_node,
     script_node,
     tts_node,
@@ -37,6 +38,7 @@ def build_graph():
     g = StateGraph(ReelState)
 
     # Register all nodes
+    g.add_node("news_topic",   news_topic_node)
     g.add_node("research",     research_node)
     g.add_node("script",       script_node)
     g.add_node("tts",          tts_node)
@@ -45,7 +47,8 @@ def build_graph():
     g.add_node("thumbnail",    thumbnail_node)
 
     # Linear flow with one conditional branch
-    g.set_entry_point("research")
+    g.set_entry_point("news_topic")
+    g.add_edge("news_topic",   "research")
     g.add_edge("research",     "script")
     g.add_edge("script",       "tts")
     g.add_edge("tts",          "video_search")

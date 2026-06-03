@@ -23,6 +23,7 @@ import hashlib
 import math
 import textwrap
 import time
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -32,6 +33,7 @@ from google.genai import types
 from rich.console import Console
 
 from config import settings
+from models import NewsSelectionOutput, ScriptOutput
 from motion_graphics import (
     create_motion_background_video,
 )
@@ -59,6 +61,11 @@ def _normalize_image_source(state: ReelState) -> str:
     if raw not in {"auto", "google", "tavily", "none"}:
         return "auto"
     return raw
+
+
+def _text_overlays_enabled() -> bool:
+    """Whether to burn generated segment text onto the final video."""
+    return os.getenv("REEL_TEXT_OVERLAYS", "false").lower().strip() in {"1", "true", "yes", "on"}
 
 
 def _can_use_google_images() -> bool:
@@ -351,6 +358,267 @@ def create_image_slideshow_video(
 
 
 # ─────────────────────────────────────────────────────────────
+# 0. LATEST NEWS NODE  (Pick one current news story)
+# ─────────────────────────────────────────────────────────────
+
+def _compact_news_result(result: dict) -> dict:
+    """Keep only source fields useful for topic selection and script context."""
+    return {
+        "title": str(result.get("title", "") or "").strip(),
+        "url": str(result.get("url", "") or "").strip(),
+        "content": str(result.get("content", "") or "").strip()[:500],
+        "published_date": str(result.get("published_date", "") or "").strip(),
+        "score": result.get("score"),
+    }
+
+
+def _format_news_candidates(results: list[dict], limit: int = 10) -> str:
+    lines = []
+    for idx, result in enumerate(results[:limit], 1):
+        title = result.get("title", "")
+        content = result.get("content", "")
+        published = result.get("published_date", "")
+        url = result.get("url", "")
+        lines.append(
+            f"{idx}. {title}\n"
+            f"   Published: {published or 'unknown'}\n"
+            f"   Summary: {content}\n"
+            f"   URL: {url}"
+        )
+    return "\n".join(lines)
+
+
+def _parse_news_selection(raw: str) -> NewsSelectionOutput:
+    raw = str(raw or "").strip()
+    try:
+        return NewsSelectionOutput.model_validate_json(raw)
+    except Exception:
+        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if not match:
+            raise
+        return NewsSelectionOutput.model_validate_json(match.group(0))
+
+
+def _news_context_block(state: ReelState) -> str:
+    if not state.get("latest_news"):
+        return ""
+
+    parts = []
+    selected = (state.get("selected_news_topic") or "").strip()
+    if selected:
+        parts.append(f"Selected latest-news topic: {selected}")
+
+    sources = state.get("news_sources", []) or []
+    if sources:
+        parts.append("Sources considered for the selected story:")
+        for idx, source in enumerate(sources[:5], 1):
+            title = source.get("title", "")
+            content = str(source.get("content", "") or "")[:250]
+            url = source.get("url", "")
+            published = source.get("published_date", "")
+            parts.append(f"[News {idx}] {title} ({published}) {content} {url}".strip())
+
+    return "\n".join(parts)
+
+
+def _select_news_with_groq(query: str, results: list[dict]) -> NewsSelectionOutput:
+    today = date.today().isoformat()
+    prompt = f"""
+You are a newsroom editor choosing ONE story for a short vertical news reel.
+
+Today is {today}. The user asked for today's latest news from various news sources.
+Pick exactly ONE specific, timely topic from the candidate stories below.
+
+Rules:
+- Prefer a story supported by more than one credible source or clearly important now.
+- Do not combine multiple unrelated stories.
+- Avoid vague topics like "latest news" or "global updates"; choose a concrete story.
+- Keep the topic short enough to become a video title.
+- Return only valid JSON matching the schema.
+
+User discovery query: {query}
+
+CANDIDATE STORIES:
+{_format_news_candidates(results, limit=10)}
+
+REQUIRED JSON SCHEMA:
+{json.dumps(NewsSelectionOutput.model_json_schema(), ensure_ascii=False)}
+"""
+
+    response = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {settings.groq_api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": settings.groq_script_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.2,
+            "max_completion_tokens": 900,
+        },
+        timeout=60,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Groq news selection failed: {response.status_code} {response.text[:200]}")
+
+    raw = str(response.json().get("choices", [{}])[0].get("message", {}).get("content", "") or "").strip()
+    return _parse_news_selection(raw)
+
+
+def _fallback_news_selection(query: str, results: list[dict]) -> NewsSelectionOutput:
+    first = results[0] if results else {}
+    title = str(first.get("title", "") or "").strip() or query
+    content = str(first.get("content", "") or "").strip()
+    return NewsSelectionOutput(
+        topic=title,
+        summary=content or f"Current news topic selected from query: {query}",
+        image_query=title,
+        source_titles=[title] if title else [],
+        rationale="Selected the highest-ranked current news result.",
+    )
+
+
+def _tavily_latest_news(query: str, country: str) -> tuple[str, list[dict]]:
+    from tavily import TavilyClient
+
+    client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+    payload = client.search(
+        query=query,
+        search_depth="advanced",
+        topic="news",
+        time_range="day",
+        days=1,
+        max_results=max(1, settings.latest_news_max_results),
+        include_answer=True,
+        include_images=True,
+        country=country or None,
+    )
+    results = [_compact_news_result(item) for item in (payload.get("results", []) or []) if isinstance(item, dict)]
+    return str(payload.get("answer", "") or ""), results
+
+
+def _groq_latest_news(query: str) -> tuple[NewsSelectionOutput, list[dict]]:
+    today = date.today().isoformat()
+    prompt = (
+        "Use web search to find today's latest news from multiple reliable news outlets. "
+        "Choose exactly ONE specific topic for a short video. "
+        "Return a JSON object with topic, summary, image_query, source_titles, and rationale. "
+        f"Today is {today}. Query: {query}"
+    )
+    response = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {settings.groq_api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": settings.groq_research_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+            "max_completion_tokens": 1200,
+        },
+        timeout=75,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Groq latest news search failed: {response.status_code} {response.text[:200]}")
+
+    payload = response.json()
+    message = payload.get("choices", [{}])[0].get("message", {})
+    selection = _parse_news_selection(str(message.get("content", "") or "").strip())
+    search_results: list[dict] = []
+    for tool in message.get("executed_tools", []) or []:
+        raw_results = tool.get("search_results", [])
+        if isinstance(raw_results, dict):
+            raw_results = raw_results.get("results", [])
+        if isinstance(raw_results, list):
+            search_results.extend(_compact_news_result(item) for item in raw_results if isinstance(item, dict))
+    return selection, search_results
+
+
+def news_topic_node(state: ReelState) -> ReelState:
+    """When requested, discover today's news and choose exactly one topic."""
+    if not state.get("latest_news"):
+        return {**state, "current_step": "news_skipped"}
+
+    query = (state.get("news_query") or settings.latest_news_query).strip() or settings.latest_news_query
+    country = (state.get("news_country") or settings.latest_news_country).strip()
+    console.print("[bold cyan]🗞️  Finding today's latest news topic...[/bold cyan]")
+
+    errors: list[str] = []
+    if os.getenv("TAVILY_API_KEY"):
+        try:
+            answer, results = _tavily_latest_news(query, country)
+            if not results:
+                raise RuntimeError("Tavily returned no news results")
+
+            if settings.groq_api_key:
+                try:
+                    selection = _select_news_with_groq(query, results)
+                except Exception as e:
+                    errors.append(f"news selection: {e}")
+                    selection = _fallback_news_selection(query, results)
+            else:
+                selection = _fallback_news_selection(query, results)
+
+            selected_topic = selection.topic.strip()
+            news_summary = (
+                f"Latest-news discovery query: {query}\n"
+                f"Selected topic: {selected_topic}\n"
+                f"Editor summary: {selection.summary}\n"
+                f"Discovery answer: {answer}"
+            ).strip()
+            console.print(f"[green]✓ Selected news topic: {selected_topic}[/green]")
+            return {
+                **state,
+                "topic": selected_topic,
+                "style": "news",
+                "image_search_query": state.get("image_search_query") or selection.image_query,
+                "selected_news_topic": selected_topic,
+                "news_sources": results,
+                "research_summary": news_summary,
+                "current_step": "news_done",
+                "errors": errors,
+            }
+        except Exception as e:
+            errors.append(f"Tavily latest news: {e}")
+            console.print(f"[yellow]⚠ Tavily latest-news search failed ({e}), trying fallback[/yellow]")
+
+    if settings.groq_api_key:
+        try:
+            selection, results = _groq_latest_news(query)
+            selected_topic = selection.topic.strip()
+            console.print(f"[green]✓ Selected news topic: {selected_topic}[/green]")
+            return {
+                **state,
+                "topic": selected_topic,
+                "style": "news",
+                "image_search_query": state.get("image_search_query") or selection.image_query,
+                "selected_news_topic": selected_topic,
+                "news_sources": results,
+                "research_summary": f"Selected topic: {selected_topic}\nEditor summary: {selection.summary}",
+                "current_step": "news_done",
+                "errors": errors,
+            }
+        except Exception as e:
+            errors.append(f"Groq latest news: {e}")
+            console.print(f"[yellow]⚠ Groq latest-news search failed ({e})[/yellow]")
+
+    console.print("[yellow]⚠ Latest-news discovery unavailable, continuing with provided topic[/yellow]")
+    fallback_topic = state.get("topic") or query
+    return {
+        **state,
+        "topic": fallback_topic,
+        "style": "news",
+        "selected_news_topic": fallback_topic,
+        "research_summary": f"Topic: {fallback_topic}",
+        "current_step": "news_failed",
+        "errors": errors or ["latest news: no configured provider succeeded"],
+    }
+
+
+# ─────────────────────────────────────────────────────────────
 # 1. RESEARCH NODE  (Groq Compound with Tavily fallback)
 # ─────────────────────────────────────────────────────────────
 
@@ -435,6 +703,9 @@ def research_node(state: ReelState) -> ReelState:
         try:
             answer, search_results = research(state["topic"])
             summary = _build_research_summary(state["topic"], answer, search_results)
+            news_context = _news_context_block(state)
+            if news_context:
+                summary = f"{news_context}\n\n{summary}"
             console.print(f"[green]✓ Internet research ready via {provider_name}[/green]")
             return {
                 **state,
@@ -446,10 +717,14 @@ def research_node(state: ReelState) -> ReelState:
             console.print(f"[yellow]⚠ {provider_name} unavailable ({e}), trying fallback[/yellow]")
 
     console.print("[yellow]⚠ Internet research unavailable, proceeding with the topic only[/yellow]")
+    fallback_summary = f"Topic: {state['topic']}"
+    news_context = _news_context_block(state)
+    if news_context:
+        fallback_summary = f"{news_context}\n\n{fallback_summary}"
     return {
         **state,
         "research_results": [],
-        "research_summary": f"Topic: {state['topic']}",
+        "research_summary": fallback_summary,
         "current_step": "research_done",
         "errors": ["research: no configured internet research provider succeeded"],
     }
@@ -458,8 +733,6 @@ def research_node(state: ReelState) -> ReelState:
 # ─────────────────────────────────────────────────────────────
 # 2. SCRIPT NODE  (Groq)
 # ─────────────────────────────────────────────────────────────
-
-from models import ScriptOutput
 
 def script_node(state: ReelState) -> ReelState:
     """Use Groq to generate hook, script, structured segments with timing + animations."""
@@ -950,7 +1223,7 @@ def _has_usable_audio(path: str | None) -> bool:
 
 def tts_node(state: ReelState) -> ReelState:
     """Convert the script to voice audio (WAV) and sync visual segments."""
-    console.print("[bold cyan]🎙️  Converting script to voice (and syncing subtitles)...[/bold cyan]")
+    console.print("[bold cyan]🎙️  Converting script to voice...[/bold cyan]")
 
     if not state.get("audio_enabled", True):
         console.print("[yellow]⚠ Audio disabled — skipping TTS and rendering a silent reel[/yellow]")
@@ -1326,10 +1599,10 @@ def subtitle_node(state: ReelState) -> ReelState:
 
 def ffmpeg_node(state: ReelState) -> ReelState:
     """
-    Merge background video + voiceover + animated text segments + optional music
+    Merge background video + voiceover + optional music
     into a final vertical reel (1080x1920, 9:16).
 
-    Each AI-generated segment is rendered as an animated drawtext overlay.
+    Segment text overlays are disabled by default for a clean, narration-first reel.
     Image slideshows already contain eased photo motion, so they are not moved
     a second time during final composition.
     """
@@ -1362,11 +1635,14 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     else:
         vf = _build_background_motion_filter(width, height, motion_style, motion_seed)
 
-    # ── Add per-segment animated text overlays ────────────────
-    segment_filters = _build_segment_drawtext_filters(segments, state)
-    if segment_filters:
-        vf += segment_filters
-        console.print(f"[green]✓ Added {len(segments)} animated text segments[/green]")
+    # ── Optional per-segment animated text overlays ───────────
+    if _text_overlays_enabled():
+        segment_filters = _build_segment_drawtext_filters(segments, state)
+        if segment_filters:
+            vf += segment_filters
+            console.print(f"[green]✓ Added {len(segments)} animated text segments[/green]")
+    else:
+        console.print("[dim]Text overlays disabled[/dim]")
 
     # ── Build command ─────────────────────────────────────────
     if not ffmpeg_bin:

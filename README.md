@@ -75,6 +75,13 @@ Optional model settings (already set in `.env.example` defaults):
 
 Groq Orpheus narration falls back to Gemini TTS, then local Windows narration when cloud TTS is unavailable.
 
+Latest news settings:
+- `LATEST_NEWS_QUERY=top latest breaking news today from reliable news outlets`
+- `LATEST_NEWS_COUNTRY=` optional Tavily country filter
+- `LATEST_NEWS_MAX_RESULTS=10`
+
+Latest-news mode chooses exactly one story before scripting. It uses Tavily news search when available, Groq to select the best single topic when configured, then the existing research, TTS, image slideshow, motion, FFmpeg, and thumbnail pipeline.
+
 ### 3. Generate your first reel
 
 ```bash
@@ -90,6 +97,12 @@ uv run main.py generate --topic "My startup failure story" --style storytelling 
 
 # Use Tavily Image slideshow background (uses Tavily API key)
 uv run main.py generate --topic "Bangla Islamic history" --style educational --duration 45 --language bangla --image-source tavily
+
+# Latest-news reel: auto-pick ONE current story, research it, narrate it, fetch images, and render video
+uv run main.py news --query "top latest breaking news today" --duration 30 --image-source auto
+
+# Or enable latest-news discovery from the normal generate command
+uv run main.py generate --topic "latest technology news" --style news --latest-news --duration 30
 ```
 
 ---
@@ -122,6 +135,11 @@ GET  /health            Health check
 curl -X POST http://localhost:8000/generate \
   -H "Content-Type: application/json" \
   -d '{"topic": "AI replacing designers", "style": "viral", "duration": 30}'
+
+# Latest-news job
+curl -X POST http://localhost:8000/generate \
+  -H "Content-Type: application/json" \
+  -d '{"topic": "latest news", "style": "news", "latest_news": true, "news_query": "technology latest news today", "duration": 30, "image_source": "auto"}'
 
 # → {"job_id": "a1b2c3d4", "status": "pending", ...}
 
@@ -231,6 +249,7 @@ Notes:
 - Photo handoffs alternate soft fades and directional transitions.
 - `REEL_IMAGE_SECONDS=5` controls the shot length.
 - `REEL_IMAGE_TRANSITION_SECONDS=0.8` controls transition duration.
+- Subtitles and generated segment text are off by default: `REEL_BURN_SUBTITLES=false`, `REEL_TEXT_OVERLAYS=false`.
 - Ensure you have rights to use any images returned by the search provider.
 
 ---
@@ -240,8 +259,7 @@ Notes:
 The default educational template now uses:
 
 - A locally generated abstract motion background instead of stock video
-- An animated topic/title intro in the first few seconds
-- Clean animated scene text without subtitle captions
+- Voice-first video without burned subtitles by default
 - Voice-first pacing for explainer reels
 
 ---

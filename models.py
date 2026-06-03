@@ -18,3 +18,11 @@ class ScriptOutput(BaseModel):
     video_query: str = Field(description="Short image search query for background visuals (e.g. 'ancient islamic history')")
     motion_style: str = Field(description="One of: cinematic_drift, punch_zoom, smooth_parallax, energetic_sway, static_lock")
     background_style: str = Field(description="One of: neural_grid, floating_cards, code_stream, news_wall, cinematic_glow, playful_shapes, minimal_mesh")
+
+
+class NewsSelectionOutput(BaseModel):
+    topic: str = Field(description="One specific current news topic selected for the reel")
+    summary: str = Field(description="Brief factual summary of the selected story")
+    image_query: str = Field(description="Short search query for online images related to the selected story")
+    source_titles: list[str] = Field(description="Titles of sources that support the selected story")
+    rationale: str = Field(description="Why this story is the best single topic for a short news reel")

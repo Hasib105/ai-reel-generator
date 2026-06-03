@@ -64,6 +64,9 @@ class ReelRequest(BaseModel):
     audio_enabled: bool = Field(True, example=True)
     image_source: str = Field(os.getenv("REEL_IMAGE_SOURCE", "auto"), example="auto")
     image_query: str = Field("", example="")
+    latest_news: bool = Field(False, example=False)
+    news_query: str = Field(os.getenv("LATEST_NEWS_QUERY", ""), example="top latest breaking news today")
+    news_country: str = Field(os.getenv("LATEST_NEWS_COUNTRY", ""), example="")
 
     @field_validator("style")
     @classmethod
@@ -101,6 +104,8 @@ class JobStatus(BaseModel):
     motion_style: Optional[str] = None
     render_pipeline: Optional[str] = None
     audio_enabled: Optional[bool] = None
+    selected_news_topic: Optional[str] = None
+    news_sources: Optional[list] = None
     caption: Optional[str] = None
     hashtags: Optional[list] = None
     errors: Optional[list] = None
@@ -124,6 +129,9 @@ async def run_pipeline(job_id: str, request: ReelRequest):
         audio_enabled=request.audio_enabled,
         image_source=request.image_source,
         image_query=request.image_query,
+        latest_news=request.latest_news,
+        news_query=request.news_query,
+        news_country=request.news_country,
     )
 
     try:
@@ -145,6 +153,8 @@ async def run_pipeline(job_id: str, request: ReelRequest):
                 "motion_style": final_state.get("motion_style"),
                 "render_pipeline": final_state.get("render_pipeline"),
                 "audio_enabled": final_state.get("audio_enabled", True),
+                "selected_news_topic": final_state.get("selected_news_topic"),
+                "news_sources": final_state.get("news_sources", []),
                 "caption": final_state.get("caption"),
                 "hashtags": final_state.get("hashtags"),
                 "errors": final_state.get("errors", []),
@@ -175,6 +185,7 @@ async def health():
         "ffmpeg_available": bool(ffmpeg_path),
         "moviepy_available": importlib.util.find_spec("moviepy") is not None,
         "default_renderer": os.getenv("REEL_RENDERER", "auto"),
+        "latest_news_query": os.getenv("LATEST_NEWS_QUERY", ""),
     }
 
 
@@ -195,6 +206,9 @@ async def generate_reel(request: ReelRequest, background_tasks: BackgroundTasks)
             "motion_graphics_path": None,
             "render_pipeline": request.renderer,
             "audio_enabled": request.audio_enabled,
+            "latest_news": request.latest_news,
+            "selected_news_topic": None,
+            "news_sources": [],
             "errors": [],
         }
 
@@ -223,6 +237,8 @@ async def get_status(job_id: str):
             motion_style=job.get("motion_style"),
             render_pipeline=job.get("render_pipeline"),
             audio_enabled=job.get("audio_enabled"),
+            selected_news_topic=job.get("selected_news_topic"),
+            news_sources=job.get("news_sources"),
             caption=job.get("caption"),
             hashtags=job.get("hashtags"),
             errors=job.get("errors"),
@@ -267,6 +283,8 @@ async def get_script(job_id: str):
             "script": final.get("script"),
             "cta": final.get("cta"),
             "motion_style": final.get("motion_style"),
+            "selected_news_topic": final.get("selected_news_topic"),
+            "news_sources": final.get("news_sources"),
             "caption": final.get("caption"),
             "hashtags": final.get("hashtags"),
             "subtitles": final.get("subtitles"),
