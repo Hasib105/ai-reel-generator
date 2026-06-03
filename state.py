@@ -13,6 +13,7 @@ import operator
 # Valid style options
 VALID_STYLES = ("viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "auto")
 VALID_RENDERERS = ("auto", "hybrid", "ffmpeg")
+VALID_IMAGE_SOURCES = ("auto", "google", "tavily", "none")
 StyleType = Literal["viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "auto"]
 RendererType = Literal["auto", "hybrid", "ffmpeg"]
 
@@ -30,6 +31,10 @@ class ReelState(TypedDict):
     language: str                       # "en" / "bn" / etc.
     renderer: str                       # Requested renderer: auto | hybrid | ffmpeg
     audio_enabled: bool                 # Whether to generate/use narration audio
+    image_source: str                   # auto | google | tavily | none
+    image_search_query: str             # Optional override for image search
+    image_urls: List[str]               # Source image URLs (if fetched)
+    image_paths: List[str]              # Downloaded image file paths
 
     # ── Research (Tavily) ──────────────────────────────────────
     research_results: List[dict]        # Raw Tavily search results
@@ -72,6 +77,8 @@ def create_initial_state(
     language: str = "english",
     renderer: str = "auto",
     audio_enabled: bool = True,
+    image_source: str = "auto",
+    image_query: str = "",
 ) -> ReelState:
     """
     Factory function to create a properly initialized ReelState.
@@ -81,6 +88,8 @@ def create_initial_state(
         style: One of 'viral', 'educational', 'storytelling'
         duration: Target duration in seconds (15-60)
         language: Language for TTS
+        image_source: Background image source (auto | google | tavily | none)
+        image_query: Optional override for image search query
 
     Returns:
         A fully initialized ReelState dictionary
@@ -97,6 +106,12 @@ def create_initial_state(
     if normalized_renderer not in VALID_RENDERERS:
         normalized_renderer = "auto"
 
+    normalized_image_source = (image_source or os.getenv("REEL_IMAGE_SOURCE", "auto")).lower().strip()
+    if normalized_image_source not in VALID_IMAGE_SOURCES:
+        normalized_image_source = "auto"
+
+    image_query = (image_query or "").strip()
+
     return ReelState(
         topic=topic,
         style=normalized_style,
@@ -104,6 +119,10 @@ def create_initial_state(
         language=language.lower().strip(),
         renderer=normalized_renderer,
         audio_enabled=audio_enabled,
+        image_source=normalized_image_source,
+        image_search_query=image_query,
+        image_urls=[],
+        image_paths=[],
         research_results=[],
         research_summary="",
         hook="",

@@ -1,6 +1,6 @@
 # 🎬 AI Reel Generator
 
-> Generate AI educational reels using **Google Gemini + LangGraph + MoviePy + FFmpeg**
+> Generate AI educational reels using **Groq + Google Gemini + LangGraph + FFmpeg**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://python.org)
 [![LangGraph](https://img.shields.io/badge/LangGraph-0.2+-orange.svg)](https://langchain-ai.github.io/langgraph/)
@@ -18,12 +18,12 @@ Topic Input
 │              LangGraph Pipeline                  │
 │                                                 │
 │  [research] ──► [script] ──► [tts]             │
-│  Tavily         Gemini       Gemini TTS         │
+│  Tavily/Groq    Gemini       Groq Orpheus       │
 │                                │                │
 │            [motion_background] ◄──┘            │
 │             Local FFmpeg graphics              │
 │                   │                             │
-│              [subtitle] ──► [render] ──► [done] │
+│                          [render] ──► [done]     │
 │              SRT file      MoviePy + FFmpeg      │
 └─────────────────────────────────────────────────┘
     │
@@ -63,12 +63,17 @@ Required keys:
 | Key | Where to get |
 |-----|-------------|
 | `GOOGLE_API_KEY` | https://aistudio.google.com/app/apikey |
+| `GROQ_API_KEY` | https://console.groq.com/keys |
 | `TAVILY_API_KEY` | https://tavily.com (optional, free tier available) |
 
 Optional model settings (already set in `.env.example` defaults):
 - `GEMINI_MODEL=gemini-3.1-flash-lite-preview`
-- `GEMINI_TTS_MODEL=gemini-2.5-flash-preview-tts`
+- `GROQ_RESEARCH_MODEL=groq/compound-mini`
+- `GROQ_SCRIPT_MODEL=llama-3.3-70b-versatile`
+- `GROQ_TTS_MODEL=canopylabs/orpheus-v1-english`
 - `GEMINI_STT_MODEL=gemini-2.5-flash-preview`
+
+Groq Orpheus narration falls back to Gemini TTS, then local Windows narration when cloud TTS is unavailable.
 
 ### 3. Generate your first reel
 
@@ -82,6 +87,9 @@ uv run main.py generate --topic "Top 5 AI tools for designers" --style education
 # Different styles
 uv run main.py generate --topic "5 Python tricks" --style educational --duration 45
 uv run main.py generate --topic "My startup failure story" --style storytelling --duration 60
+
+# Use Tavily Image slideshow background (uses Tavily API key)
+uv run main.py generate --topic "Bangla Islamic history" --style educational --duration 45 --language bangla --image-source tavily
 ```
 
 ---
@@ -203,13 +211,37 @@ Set it with `--renderer hybrid` on the CLI, send `"renderer": "hybrid"` to the A
 
 ---
 
+## Image Slideshow Backgrounds (Google or Tavily)
+
+Option A: Google Custom Search Engine (CSE)
+
+- `GOOGLE_CSE_API_KEY`
+- `GOOGLE_CSE_CX`
+
+Option B: Tavily (uses your existing `TAVILY_API_KEY`)
+
+Then choose the image source:
+
+```bash
+uv run main.py generate --topic "Bangla Islamic history" --language bangla --image-source tavily
+```
+
+Notes:
+- Each slideshow image gets a five-second smoothstep-eased Ken Burns-style shot.
+- Photo handoffs alternate soft fades and directional transitions.
+- `REEL_IMAGE_SECONDS=5` controls the shot length.
+- `REEL_IMAGE_TRANSITION_SECONDS=0.8` controls transition duration.
+- Ensure you have rights to use any images returned by the search provider.
+
+---
+
 ## Visual Style
 
 The default educational template now uses:
 
 - A locally generated abstract motion background instead of stock video
 - An animated topic/title intro in the first few seconds
-- Minimal subtitles centered near the bottom
+- Clean animated scene text without subtitle captions
 - Voice-first pacing for explainer reels
 
 ---

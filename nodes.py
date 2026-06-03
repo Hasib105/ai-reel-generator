@@ -2,13 +2,12 @@
 nodes.py — All LangGraph Node Functions
 
 Each function is a node in the graph:
-  1. research_node       → Tavily search for topic context
-  2. script_node         → Gemini generates hook/script/captions
-    3. tts_node            → Gemini TTS converts script to voice
-  4. video_search_node   → Local FFmpeg motion background generation
-  5. subtitle_node       → Generates SRT subtitle file
-  6. ffmpeg_node         → Merges everything into a final reel
-  7. thumbnail_node      → Extracts thumbnail frame
+  1. research_node       → Internet search for topic context
+  2. script_node         → Groq generates hook/script/captions
+  3. tts_node            → Groq Orpheus converts script to voice
+  4. video_search_node   → Image slideshow or local motion background
+  5. ffmpeg_node         → Merges everything into a final reel
+  6. thumbnail_node      → Extracts thumbnail frame
 """
 
 import os
@@ -17,15 +16,18 @@ import json
 import io
 import shutil
 import subprocess
+import base64
+import tempfile
 import wave
 import hashlib
+import math
 import textwrap
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 from google import genai
-from google.genai import errors as genai_errors
 from google.genai import types
 from rich.console import Console
 
@@ -51,71 +53,417 @@ def _resolve_ffmpeg_executable() -> str | None:
         return None
 
 
-# ─────────────────────────────────────────────────────────────
-# 1. RESEARCH NODE  (Tavily)
-# ─────────────────────────────────────────────────────────────
+def _normalize_image_source(state: ReelState) -> str:
+    """Normalize requested image source for backgrounds."""
+    raw = str(state.get("image_source") or settings.reel_image_source or "auto").lower().strip()
+    if raw not in {"auto", "google", "tavily", "none"}:
+        return "auto"
+    return raw
 
-def research_node(state: ReelState) -> ReelState:
-    """Search for up-to-date facts about the topic using Tavily."""
-    console.print("[bold cyan]🔍 Researching topic with Tavily...[/bold cyan]")
+
+def _can_use_google_images() -> bool:
+    return bool(settings.google_cse_api_key and settings.google_cse_cx)
+
+
+def _can_use_tavily_images() -> bool:
+    return bool(os.getenv("TAVILY_API_KEY"))
+
+
+def _resolve_image_query(state: ReelState) -> str:
+    query = (state.get("image_search_query") or "").strip()
+    if query:
+        return query
+    query = (state.get("video_query") or "").strip()
+    if query:
+        return query
+    return str(state.get("topic", "")).strip()
+
+
+def _google_image_search(query: str, max_results: int = 8) -> list[str]:
+    """Fetch image URLs from Google Custom Search JSON API."""
+    api_key = settings.google_cse_api_key
+    cx = settings.google_cse_cx
+    if not api_key or not cx:
+        raise RuntimeError("Google CSE credentials are not configured")
+
+    num = max(1, min(int(max_results), 10))
+    safe = (settings.google_cse_safe or "active").lower().strip()
+    img_size = (settings.google_cse_img_size or "large").lower().strip()
+    img_type = (settings.google_cse_img_type or "photo").lower().strip()
+    rights = (settings.google_cse_rights or "").strip()
+
+    params = {
+        "key": api_key,
+        "cx": cx,
+        "q": query,
+        "searchType": "image",
+        "num": num,
+        "safe": safe,
+        "imgSize": img_size,
+        "imgType": img_type,
+    }
+    if rights:
+        params["rights"] = rights
+
+    response = requests.get("https://www.googleapis.com/customsearch/v1", params=params, timeout=20)
+    if response.status_code != 200:
+        raise RuntimeError(f"Google image search failed: {response.status_code} {response.text[:200]}")
+
+    payload = response.json()
+    items = payload.get("items", []) or []
+    urls = [item.get("link") for item in items if item.get("link")]
+    return [u for u in urls if isinstance(u, str) and u.startswith("http")]
+
+
+def _extract_image_urls(payload: dict) -> list[str]:
+    urls: list[str] = []
+    images = payload.get("images") or []
+    if isinstance(images, list):
+        for item in images:
+            if isinstance(item, str):
+                urls.append(item)
+            elif isinstance(item, dict):
+                for key in ("url", "image_url", "link"):
+                    value = item.get(key)
+                    if value:
+                        urls.append(value)
+
+    results = payload.get("results") or []
+    if isinstance(results, list):
+        for item in results:
+            if isinstance(item, dict):
+                for key in ("image_url", "image", "thumbnail", "thumbnail_url"):
+                    value = item.get(key)
+                    if value:
+                        urls.append(value)
+
+    return [u for u in urls if isinstance(u, str) and u.startswith("http")]
+
+
+def _tavily_image_search(query: str, max_results: int = 8) -> list[str]:
+    """Fetch image URLs via Tavily search results when available."""
+    api_key = os.getenv("TAVILY_API_KEY")
+    if not api_key:
+        raise RuntimeError("Tavily API key is not configured")
+
+    from tavily import TavilyClient
+    client = TavilyClient(api_key=api_key)
 
     try:
-        from tavily import TavilyClient
-        client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
-
-        results = client.search(
-            query=state["topic"],
-            search_depth="advanced",
-            max_results=5,
-            include_answer=True,
+        response = client.search(
+            query=query,
+            search_depth="basic",
+            max_results=max_results,
+            include_images=True,
+        )
+    except TypeError:
+        response = client.search(
+            query=query,
+            search_depth="basic",
+            max_results=max_results,
         )
 
-        search_results = results.get("results", [])
-        answer = results.get("answer", "")
+    if not isinstance(response, dict):
+        return []
+    return _extract_image_urls(response)
 
-        # Build a condensed research summary for Gemini
-        summary_parts = [f"Topic: {state['topic']}"]
-        if answer:
-            summary_parts.append(f"Quick Answer: {answer}")
 
-        for i, r in enumerate(search_results[:3], 1):
-            title = r.get("title", "")
-            content = r.get("content", "")[:300]
-            summary_parts.append(f"[{i}] {title}: {content}")
+def _guess_image_extension(content_type: str, url: str) -> str:
+    if content_type:
+        content_type = content_type.split(";")[0].strip().lower()
+    mapping = {
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+    }
+    if content_type in mapping:
+        return mapping[content_type]
 
-        summary = "\n".join(summary_parts)
+    parsed = urlparse(url)
+    suffix = Path(parsed.path).suffix.lower()
+    if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
+        return ".jpg" if suffix == ".jpeg" else suffix
+    return ".jpg"
 
-        console.print(f"[green]✓ Found {len(search_results)} research results[/green]")
 
-        return {
-            **state,
-            "research_results": search_results,
-            "research_summary": summary,
-            "current_step": "research_done",
-        }
+def _download_images(image_urls: list[str], output_dir: Path, max_images: int) -> list[str]:
+    images_dir = output_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = int(os.getenv("REEL_IMAGE_MAX_BYTES", "5242880"))
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; AI-Reel-Generator/1.0)"}
 
-    except Exception as e:
-        console.print(f"[yellow]⚠ Tavily unavailable ({e}), proceeding without research[/yellow]")
-        return {
-            **state,
-            "research_results": [],
-            "research_summary": f"Topic: {state['topic']}",
-            "current_step": "research_done",
-            "errors": [f"research: {str(e)}"],
-        }
+    downloaded = []
+    for idx, url in enumerate(image_urls):
+        if len(downloaded) >= max_images:
+            break
+        try:
+            resp = requests.get(url, stream=True, headers=headers, timeout=20)
+            if resp.status_code != 200:
+                continue
+            content_type = (resp.headers.get("content-type") or "").lower()
+            if not content_type.startswith("image/"):
+                continue
+            content_len = resp.headers.get("content-length")
+            if content_len and int(content_len) > max_bytes:
+                continue
+
+            ext = _guess_image_extension(content_type, url)
+            name_hash = hashlib.md5(url.encode("utf-8")).hexdigest()[:10]
+            file_name = f"img_{idx+1}_{name_hash}{ext}"
+            file_path = images_dir / file_name
+
+            total = 0
+            with open(file_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=256 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        break
+                    f.write(chunk)
+
+            if total == 0 or total > max_bytes:
+                if file_path.exists():
+                    file_path.unlink(missing_ok=True)
+                continue
+
+            downloaded.append(str(file_path))
+        except Exception:
+            continue
+
+    return downloaded
+
+
+def _build_photo_motion_filter(motion: str, duration: float, fps: int, width: int, height: int) -> str:
+    """Create a stable, eased Ken Burns move from an overscaled source image."""
+    frames = max(1, int(duration * fps))
+    last_frame = max(1, frames - 1)
+    progress = f"min(1,on/{last_frame})"
+    ease = f"({progress}*{progress}*(3-2*{progress}))"
+    render_scale = max(2, int(os.getenv("REEL_IMAGE_RENDER_SCALE", "2")))
+    render_width = width * render_scale
+    render_height = height * render_scale
+
+    if motion == "zoom_out":
+        zoom_expr = f"1.10-0.10*{ease}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif motion == "pan_left":
+        zoom_expr = "1.08"
+        x_expr = f"(iw-iw/zoom)*(1-{ease})"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif motion == "pan_right":
+        zoom_expr = "1.08"
+        x_expr = f"(iw-iw/zoom)*{ease}"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:
+        zoom_expr = f"1.0+0.10*{ease}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+
+    return (
+        f"scale={render_width}:{render_height}:force_original_aspect_ratio=increase,"
+        f"crop={render_width}:{render_height},"
+        "format=yuv420p,"
+        f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
+        f"d={frames}:s={width}x{height}:fps={fps},"
+        "setsar=1"
+    )
+
+
+def create_image_slideshow_video(
+    image_paths: list[str],
+    output_path: str,
+    duration: float,
+    ffmpeg_bin: str,
+) -> str:
+    """Create a smoothly animated image slideshow with gentle transitions."""
+    if not image_paths:
+        raise RuntimeError("No images available to build slideshow")
+
+    width = int(os.getenv("REEL_WIDTH", "1080"))
+    height = int(os.getenv("REEL_HEIGHT", "1920"))
+    fps = int(os.getenv("REEL_FPS", "30"))
+
+    image_duration = max(0.1, float(os.getenv("REEL_IMAGE_SECONDS", "5")))
+    image_count = max(1, math.ceil(float(duration) / image_duration))
+    selected_paths = [image_paths[idx % len(image_paths)] for idx in range(image_count)]
+    transition = min(
+        float(os.getenv("REEL_IMAGE_TRANSITION_SECONDS", "0.8")),
+        image_duration * 0.25,
+    )
+    motion_sequence = ("zoom_in", "pan_left", "zoom_out", "pan_right")
+    transition_sequence = ("fade", "smoothleft", "fade", "smoothright")
+
+    input_args: list[str] = []
+    filter_parts: list[str] = []
+
+    for idx, path in enumerate(selected_paths):
+        clip_duration = image_duration + transition
+        input_args += ["-loop", "1", "-t", f"{clip_duration:.2f}", "-i", path]
+        photo_filter = _build_photo_motion_filter(
+            motion_sequence[idx % len(motion_sequence)],
+            clip_duration,
+            fps,
+            width,
+            height,
+        )
+        filter_parts.append(f"[{idx}:v]{photo_filter}[v{idx}]")
+
+    current_label = "v0"
+    xfade_parts: list[str] = []
+    if image_count > 1:
+        for idx in range(1, image_count):
+            offset = idx * image_duration
+            transition_name = transition_sequence[(idx - 1) % len(transition_sequence)]
+            xfade_parts.append(
+                f"[{current_label}][v{idx}]"
+                f"xfade=transition={transition_name}:duration={transition:.3f}:offset={offset:.3f}[x{idx}]"
+            )
+            current_label = f"x{idx}"
+
+    filter_complex = ";".join(filter_parts + xfade_parts)
+
+    cmd = [ffmpeg_bin, "-y", *input_args]
+    if filter_complex:
+        cmd += ["-filter_complex", filter_complex, "-map", f"[{current_label}]"]
+    cmd += [
+        "-t",
+        f"{duration:.2f}",
+        "-r",
+        str(fps),
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        output_path,
+    ]
+
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if result.returncode != 0:
+        stderr = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Image slideshow render failed: {stderr[-500:]}")
+
+    return output_path
 
 
 # ─────────────────────────────────────────────────────────────
-# 2. SCRIPT NODE  (Gemini)
+# 1. RESEARCH NODE  (Groq Compound with Tavily fallback)
+# ─────────────────────────────────────────────────────────────
+
+def _build_research_summary(topic: str, answer: str, results: list[dict]) -> str:
+    """Build a compact context block for the reel script writer."""
+    summary_parts = [f"Topic: {topic}"]
+    if answer:
+        summary_parts.append(f"Internet research: {answer}")
+
+    for i, result in enumerate(results[:3], 1):
+        title = result.get("title", "")
+        content = result.get("content", "")[:300]
+        url = result.get("url", "")
+        summary_parts.append(f"[{i}] {title}: {content} {url}".strip())
+
+    return "\n".join(summary_parts)
+
+
+def _groq_research(topic: str) -> tuple[str, list[dict]]:
+    """Ask Groq Compound to research the topic using its built-in web search."""
+    response = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {settings.groq_api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": settings.groq_research_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        "Use one web search to find current, reliable facts about this topic. "
+                        "Return a brief factual summary for a short educational video and "
+                        f"include source citations where possible.\n\nTopic: {topic}"
+                    ),
+                }
+            ],
+            "max_completion_tokens": 800,
+        },
+        timeout=60,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Groq research failed: {response.status_code} {response.text[:200]}")
+
+    payload = response.json()
+    message = payload.get("choices", [{}])[0].get("message", {})
+    answer = str(message.get("content", "") or "").strip()
+    search_results: list[dict] = []
+    for tool in message.get("executed_tools", []) or []:
+        raw_results = tool.get("search_results", [])
+        if isinstance(raw_results, dict):
+            raw_results = raw_results.get("results", [])
+        if isinstance(raw_results, list):
+            search_results.extend(item for item in raw_results if isinstance(item, dict))
+    return answer, search_results
+
+
+def _tavily_research(topic: str) -> tuple[str, list[dict]]:
+    """Search Tavily when Groq Compound is unavailable."""
+    from tavily import TavilyClient
+    client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+    payload = client.search(
+        query=topic,
+        search_depth="advanced",
+        max_results=5,
+        include_answer=True,
+    )
+    return str(payload.get("answer", "") or ""), payload.get("results", []) or []
+
+
+def research_node(state: ReelState) -> ReelState:
+    """Search the internet for current facts, with a Groq Compound fallback."""
+    providers = []
+    if os.getenv("TAVILY_API_KEY"):
+        providers.append(("Tavily", _tavily_research))
+    if settings.groq_api_key:
+        providers.append(("Groq Compound", _groq_research))
+
+    for provider_name, research in providers:
+        console.print(f"[bold cyan]🔍 Researching topic with {provider_name}...[/bold cyan]")
+        try:
+            answer, search_results = research(state["topic"])
+            summary = _build_research_summary(state["topic"], answer, search_results)
+            console.print(f"[green]✓ Internet research ready via {provider_name}[/green]")
+            return {
+                **state,
+                "research_results": search_results,
+                "research_summary": summary,
+                "current_step": "research_done",
+            }
+        except Exception as e:
+            console.print(f"[yellow]⚠ {provider_name} unavailable ({e}), trying fallback[/yellow]")
+
+    console.print("[yellow]⚠ Internet research unavailable, proceeding with the topic only[/yellow]")
+    return {
+        **state,
+        "research_results": [],
+        "research_summary": f"Topic: {state['topic']}",
+        "current_step": "research_done",
+        "errors": ["research: no configured internet research provider succeeded"],
+    }
+
+
+# ─────────────────────────────────────────────────────────────
+# 2. SCRIPT NODE  (Groq)
 # ─────────────────────────────────────────────────────────────
 
 from models import ScriptOutput
 
 def script_node(state: ReelState) -> ReelState:
-    """Use Gemini to generate hook, script, structured segments with timing + animations."""
-    console.print("[bold cyan]✍️  Generating script with Gemini...[/bold cyan]")
-
-    client = genai.Client(api_key=settings.google_api_key or os.getenv("GOOGLE_API_KEY"))
+    """Use Groq to generate hook, script, structured segments with timing + animations."""
+    console.print("[bold cyan]✍️  Generating script with Groq...[/bold cyan]")
 
     style_instructions = {
         "educational": "Teach clearly, use simple language, add surprising facts.",
@@ -169,6 +517,7 @@ ANIMATION OPTIONS (choose per segment to create variety):
 VARIETY RULE: Do NOT use the same animation for all segments. Mix at least 3-4 different animation types across the reel to keep it visually dynamic and engaging.
 
 Additional rules:
+- Return only a valid JSON object with every field from the requested schema.
 - Hook must create instant curiosity or shock
 - Script (voiceover combined) must be conversational, not robotic
 - Choose motion_style that best matches topic energy:
@@ -185,27 +534,56 @@ Additional rules:
     - cinematic_glow: premium storytelling, emotional, dramatic concepts
     - playful_shapes: simple educational, creator tips, approachable content
     - minimal_mesh: serious, clean, minimal explainers
+
+REQUIRED JSON SCHEMA:
+{json.dumps(ScriptOutput.model_json_schema(), ensure_ascii=False)}
 """
 
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ScriptOutput,
-        ),
-    )
-    raw = (response.text or "").strip()
+    headers = {
+        "Authorization": f"Bearer {settings.groq_api_key}",
+        "Content-Type": "application/json",
+    }
+    messages = [{"role": "user", "content": prompt}]
+    data = None
+    validation_error = None
 
-    # Parse JSON directly
-    try:
-        if hasattr(response, "parsed") and response.parsed:
-            data = response.parsed.model_dump()
-        else:
-            data = json.loads(raw)
-    except Exception:
-        console.print("[yellow]⚠ Failed to parse JSON, falling back...[/yellow]")
-        data = {"hook": "", "script": "", "segments": []}
+    for attempt in range(2):
+        response = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": settings.groq_script_model,
+                "messages": messages,
+                "response_format": {"type": "json_object"},
+                "temperature": 0.7 if attempt == 0 else 0.2,
+                "max_completion_tokens": 4096,
+            },
+            timeout=90,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Groq script generation failed: {response.status_code} {response.text[:300]}")
+        payload = response.json()
+        raw = str(payload.get("choices", [{}])[0].get("message", {}).get("content", "") or "").strip()
+
+        try:
+            data = ScriptOutput.model_validate_json(raw).model_dump()
+            break
+        except Exception as e:
+            validation_error = e
+            messages = [
+                *messages,
+                {"role": "assistant", "content": raw},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your JSON did not match the required schema. Return a corrected JSON object only. "
+                        f"Validation error: {e}"
+                    ),
+                },
+            ]
+
+    if data is None:
+        raise RuntimeError(f"Groq returned an invalid script payload: {validation_error}")
 
     # Extract segments and validate/fix them
     segments = data.get("segments", [])
@@ -410,11 +788,168 @@ def _repair_subtitle_spacing(text: str) -> str:
 
 
 # ─────────────────────────────────────────────────────────────
-# 3. TTS NODE  (Gemini TTS)
+# 3. TTS NODE  (Groq Orpheus with Gemini fallback)
 # ─────────────────────────────────────────────────────────────
 
+def _supports_groq_tts(state: ReelState) -> bool:
+    language = str(state.get("language", "english") or "english").lower().strip()
+    return bool(settings.groq_api_key and language in {"english", "en", "arabic", "ar"})
+
+
+def _split_tts_text(text: str, max_chars: int = 200) -> list[str]:
+    """Split narration into Groq Orpheus-compatible chunks."""
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if not clean:
+        return []
+    return textwrap.wrap(
+        clean,
+        width=max_chars,
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+
+
+def _combine_wav_chunks(wav_chunks: list[bytes]) -> bytes:
+    """Join compatible WAV responses without introducing audio gaps."""
+    if not wav_chunks:
+        raise RuntimeError("TTS returned no audio")
+    if len(wav_chunks) == 1:
+        return wav_chunks[0]
+
+    combined_frames = bytearray()
+    audio_format: tuple[int, int, int] | None = None
+    for wav_bytes in wav_chunks:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            current_format = (
+                wav_file.getnchannels(),
+                wav_file.getsampwidth(),
+                wav_file.getframerate(),
+            )
+            if audio_format is None:
+                audio_format = current_format
+            elif current_format != audio_format:
+                raise RuntimeError("TTS returned incompatible WAV chunks")
+            combined_frames.extend(wav_file.readframes(wav_file.getnframes()))
+
+    channels, sample_width, sample_rate = audio_format or (1, 2, 24000)
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(sample_width)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(combined_frames)
+    return output.getvalue()
+
+
+def _groq_tts_wav(text: str, state: ReelState) -> bytes:
+    """Generate a WAV narration clip with Groq Orpheus."""
+    language = str(state.get("language", "english") or "english").lower().strip()
+    if language in {"arabic", "ar"}:
+        model = os.getenv("GROQ_TTS_ARABIC_MODEL", "canopylabs/orpheus-arabic-saudi")
+        voice = os.getenv("GROQ_TTS_ARABIC_VOICE", "noura")
+    else:
+        model = settings.groq_tts_model
+        voice = settings.groq_tts_voice
+
+    wav_chunks = []
+    for chunk in _split_tts_text(text):
+        response = requests.post(
+            "https://api.groq.com/openai/v1/audio/speech",
+            headers={
+                "Authorization": f"Bearer {settings.groq_api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "voice": voice,
+                "input": chunk,
+                "response_format": "wav",
+            },
+            timeout=60,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Groq TTS failed: {response.status_code} {response.text[:200]}")
+        wav_chunks.append(response.content)
+
+    return _combine_wav_chunks(wav_chunks)
+
+
+def _gemini_tts_wav(client, text: str) -> bytes:
+    """Generate a WAV narration clip with Gemini TTS."""
+    response = client.models.generate_content(
+        model=settings.gemini_tts_model,
+        contents=text,
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=settings.gemini_tts_voice,
+                    )
+                )
+            ),
+        ),
+    )
+    return _extract_wav_from_response(response)
+
+
+def _windows_sapi_tts_wav(text: str) -> bytes:
+    """Generate narration locally with Windows Speech Synthesis."""
+    powershell = shutil.which("powershell") or shutil.which("powershell.exe")
+    if os.name != "nt" or not powershell:
+        raise RuntimeError("Local Windows TTS is unavailable")
+
+    encoded_text = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        wav_path = Path(tmp.name)
+
+    escaped_path = str(wav_path).replace("'", "''")
+    script = (
+        f"$text=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_text}'));"
+        f"$path='{escaped_path}';"
+        "Add-Type -AssemblyName System.Speech;"
+        "$voice=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+        "$voice.Rate=[int]$env:WINDOWS_TTS_RATE;"
+        "$voice.Volume=[int]$env:WINDOWS_TTS_VOLUME;"
+        "$voice.SetOutputToWaveFile($path);"
+        "$voice.Speak($text);"
+        "$voice.Dispose();"
+    )
+    env = {
+        **os.environ,
+        "WINDOWS_TTS_RATE": os.getenv("WINDOWS_TTS_RATE", "0"),
+        "WINDOWS_TTS_VOLUME": os.getenv("WINDOWS_TTS_VOLUME", "100"),
+    }
+    try:
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Local Windows TTS failed: {(result.stderr or result.stdout)[-300:]}")
+        audio_bytes = wav_path.read_bytes()
+        if len(audio_bytes) <= 44:
+            raise RuntimeError("Local Windows TTS returned empty audio")
+        return audio_bytes
+    finally:
+        wav_path.unlink(missing_ok=True)
+
+
+def _has_usable_audio(path: str | None) -> bool:
+    """Check that an audio asset exists and contains more than a WAV header."""
+    if not path:
+        return False
+    try:
+        return Path(path).is_file() and Path(path).stat().st_size > 44
+    except OSError:
+        return False
+
+
 def tts_node(state: ReelState) -> ReelState:
-    """Convert the script to voice audio (WAV) using Gemini TTS and sync segments."""
+    """Convert the script to voice audio (WAV) and sync visual segments."""
     console.print("[bold cyan]🎙️  Converting script to voice (and syncing subtitles)...[/bold cyan]")
 
     if not state.get("audio_enabled", True):
@@ -429,36 +964,46 @@ def tts_node(state: ReelState) -> ReelState:
     output_dir.mkdir(parents=True, exist_ok=True)
     voice_path = str(output_dir / "voice.wav")
 
+    use_groq = _supports_groq_tts(state)
+    use_gemini = True
+    provider_name = "Groq Orpheus" if use_groq else "Gemini TTS"
+    if settings.groq_api_key and not use_groq:
+        console.print("[yellow]⚠ Groq TTS does not support this language, using Gemini TTS[/yellow]")
     client = genai.Client(api_key=settings.google_api_key or os.getenv("GOOGLE_API_KEY"))
+
+    def synthesize(text: str) -> bytes:
+        nonlocal use_groq, use_gemini, provider_name
+        if use_groq:
+            try:
+                return _groq_tts_wav(text, state)
+            except Exception as e:
+                use_groq = False
+                provider_name = "Gemini TTS"
+                console.print(f"[yellow]⚠ Groq Orpheus unavailable ({e}), using Gemini TTS[/yellow]")
+        if use_gemini:
+            try:
+                return _gemini_tts_wav(client, text)
+            except Exception as e:
+                use_gemini = False
+                provider_name = "Local Windows TTS"
+                console.print(f"[yellow]⚠ Gemini TTS unavailable ({e}), using local Windows narration[/yellow]")
+        provider_name = "Local Windows TTS"
+        return _windows_sapi_tts_wav(text)
 
     segments = state.get("segments", [])
     if not segments:
         # Fallback if no segments are found
         full_script = f"{state['hook']}. {state['script']} {state['cta']}"
         try:
-            response = client.models.generate_content(
-                model=settings.gemini_tts_model,
-                contents=full_script,
-                config=types.GenerateContentConfig(
-                    response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(
-                        voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                voice_name=settings.gemini_tts_voice,
-                            )
-                        )
-                    ),
-                ),
-            )
-        except genai_errors.APIError as e:
-            console.print(f"[red]✗ Gemini TTS failed: {e}[/red]")
+            audio_bytes = synthesize(full_script)
+        except Exception as e:
+            console.print(f"[red]✗ {provider_name} failed: {e}[/red]")
             return {**state, "errors": [f"tts: {str(e)}"], "current_step": "tts_failed"}
 
-        audio_bytes = _extract_wav_from_response(response)
         with open(voice_path, "wb") as f:
             f.write(audio_bytes)
 
-        console.print(f"[green]✓ Voice saved → {voice_path}[/green]")
+        console.print(f"[green]✓ Voice saved via {provider_name} → {voice_path}[/green]")
         return {**state, "voice_audio_path": voice_path, "current_step": "tts_done"}
 
     # Process segment by segment to perfectly sync audio duration with visual duration
@@ -472,6 +1017,7 @@ def tts_node(state: ReelState) -> ReelState:
     updated_segments = []
     
     for i, seg in enumerate(segments):
+        seg = dict(seg)
         # Prefer the voiceover field, fallback to on-screen text
         text_to_speak = seg.get("voiceover", "").strip() or seg.get("text", "").strip()
         if not text_to_speak:
@@ -479,31 +1025,19 @@ def tts_node(state: ReelState) -> ReelState:
             continue
             
         try:
-            time.sleep(2)
+            if not use_groq:
+                time.sleep(2)
             for retry in range(3):
                 try:
-                    response = client.models.generate_content(
-                        model=settings.gemini_tts_model,
-                        contents=text_to_speak,
-                        config=types.GenerateContentConfig(
-                            response_modalities=["AUDIO"],
-                            speech_config=types.SpeechConfig(
-                                voice_config=types.VoiceConfig(
-                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                        voice_name=settings.gemini_tts_voice,
-                                    )
-                                )
-                            ),
-                        ),
-                    )
+                    wav_bytes = synthesize(text_to_speak)
                     break
-                except genai_errors.APIError as e:
+                except Exception as e:
                     if "429" in str(e) and retry < 2:
-                        console.print(f"  [dim]Rate limit hit. Waiting 60s before retry...[/dim]")
-                        time.sleep(60)
+                        retry_delay = 5 if use_groq else 60
+                        console.print(f"  [dim]Rate limit hit. Waiting {retry_delay}s before retry...[/dim]")
+                        time.sleep(retry_delay)
                     else:
                         raise e
-            wav_bytes = _extract_wav_from_response(response)
             
             with wave.open(io.BytesIO(wav_bytes), "rb") as w:
                 frames = w.readframes(w.getnframes())
@@ -534,6 +1068,17 @@ def tts_node(state: ReelState) -> ReelState:
             updated_segments.append(seg)
             continue
             
+    if not out_frames:
+        Path(voice_path).unlink(missing_ok=True)
+        msg = "No narration audio could be generated"
+        console.print(f"[red]✗ {msg}[/red]")
+        return {
+            **state,
+            "voice_audio_path": None,
+            "errors": [f"tts: {msg}"],
+            "current_step": "tts_failed",
+        }
+
     with wave.open(voice_path, "wb") as w:
         w.setnchannels(channels)
         w.setsampwidth(sampwidth)
@@ -547,7 +1092,7 @@ def tts_node(state: ReelState) -> ReelState:
     # Re-build subtitles based on correctly sync'd audio times
     subtitles = _segments_to_subtitles(updated_segments)
 
-    console.print(f"[green]✓ Voice saved & segments synced → {voice_path} ({total_actual_duration:.2f}s)[/green]")
+    console.print(f"[green]✓ Voice saved via {provider_name} & segments synced → {voice_path} ({total_actual_duration:.2f}s)[/green]")
 
     return {
         **state,
@@ -612,13 +1157,69 @@ def _sample_rate_from_mime_type(mime_type: str | None) -> int:
 # ─────────────────────────────────────────────────────────────
 
 def video_search_node(state: ReelState) -> ReelState:
-    """Generate a local abstract motion background for educational reels."""
-    console.print("[bold cyan]🎬 Generating local motion-graphics background...[/bold cyan]")
+    """Generate a background video: Google image slideshow or local motion graphics."""
+    console.print("[bold cyan]🎬 Building background visuals...[/bold cyan]")
 
     output_dir = Path(os.getenv("OUTPUT_DIR", "./output"))
     output_dir.mkdir(parents=True, exist_ok=True)
     video_path = str(output_dir / "background.mp4")
     ffmpeg_bin = _resolve_ffmpeg_executable()
+
+    image_source = _normalize_image_source(state)
+    image_urls: list[str] = []
+    image_paths: list[str] = []
+
+    if image_source != "none":
+        preferred_sources: list[str] = []
+        if image_source == "auto":
+            if _can_use_google_images():
+                preferred_sources.append("google")
+            if _can_use_tavily_images():
+                preferred_sources.append("tavily")
+        else:
+            preferred_sources = [image_source]
+
+        if image_source == "google" and not _can_use_google_images():
+            console.print("[yellow]⚠ Google image search is not configured — skipping[/yellow]")
+        if image_source == "tavily" and not _can_use_tavily_images():
+            console.print("[yellow]⚠ Tavily image search is not configured — skipping[/yellow]")
+
+        for source in preferred_sources:
+            try:
+                query = _resolve_image_query(state)
+                shot_seconds = max(0.1, float(os.getenv("REEL_IMAGE_SECONDS", "5")))
+                shot_count = max(1, math.ceil(float(state.get("duration", 30) or 30) / shot_seconds))
+                max_images = max(shot_count, int(os.getenv("REEL_IMAGE_COUNT", str(settings.google_cse_num or 8))))
+                if source == "google":
+                    image_urls = _google_image_search(query, max_results=max_images)
+                else:
+                    image_urls = _tavily_image_search(query, max_results=max_images)
+
+                image_paths = _download_images(image_urls, output_dir, max_images)
+                if image_paths and ffmpeg_bin:
+                    slideshow_path = str(output_dir / "background_images.mp4")
+                    create_image_slideshow_video(
+                        image_paths=image_paths,
+                        output_path=slideshow_path,
+                        duration=float(state.get("duration", 30) or 30),
+                        ffmpeg_bin=ffmpeg_bin,
+                    )
+                    console.print(f"[green]✓ Image slideshow saved → {slideshow_path}[/green]")
+                    return {
+                        **state,
+                        "background_video_path": slideshow_path,
+                        "image_source": source,
+                        "image_urls": image_urls,
+                        "image_paths": image_paths,
+                        "current_step": "video_done",
+                    }
+
+                if image_urls:
+                    console.print("[yellow]⚠ Image downloads failed — trying fallback source[/yellow]")
+                else:
+                    console.print("[yellow]⚠ No images found — trying fallback source[/yellow]")
+            except Exception as e:
+                console.print(f"[yellow]⚠ {source} image search failed ({e}) — trying fallback[/yellow]")
 
     try:
         if not ffmpeg_bin:
@@ -638,6 +1239,9 @@ def video_search_node(state: ReelState) -> ReelState:
     return {
         **state,
         "background_video_path": video_path,
+        "image_source": image_source,
+        "image_urls": image_urls,
+        "image_paths": image_paths,
         "current_step": "video_done",
     }
 
@@ -725,8 +1329,9 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     Merge background video + voiceover + animated text segments + optional music
     into a final vertical reel (1080x1920, 9:16).
 
-    Instead of static SRT subtitles, each AI-generated segment is rendered as
-    an individually animated drawtext overlay with fade/slide/zoom/pop effects.
+    Each AI-generated segment is rendered as an animated drawtext overlay.
+    Image slideshows already contain eased photo motion, so they are not moved
+    a second time during final composition.
     """
     console.print("[bold cyan]🎬 Compositing reel with FFmpeg...[/bold cyan]")
 
@@ -752,33 +1357,16 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     seed_text = f"{state.get('topic', '')}|{state.get('style', '')}|{motion_style}"
     motion_seed = int(hashlib.md5(seed_text.encode("utf-8")).hexdigest()[:8], 16)
 
-    vf = _build_background_motion_filter(width, height, motion_style, motion_seed)
+    if state.get("image_paths"):
+        vf = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1"
+    else:
+        vf = _build_background_motion_filter(width, height, motion_style, motion_seed)
 
     # ── Add per-segment animated text overlays ────────────────
     segment_filters = _build_segment_drawtext_filters(segments, state)
     if segment_filters:
         vf += segment_filters
         console.print(f"[green]✓ Added {len(segments)} animated text segments[/green]")
-    else:
-        # Fallback: use SRT subtitles if no segments are available
-        srt_path = state.get("srt_path", "")
-        if srt_path and Path(srt_path).exists():
-            sub_font = os.getenv("REEL_SUB_FONT", "Montserrat").replace("'", "")
-            sub_size = int(os.getenv("REEL_SUB_SIZE", "56"))
-            sub_margin_v = int(os.getenv("REEL_SUB_MARGIN_V", "120"))
-            sub_margin_h = int(os.getenv("REEL_SUB_MARGIN_H", "70"))
-            sub_outline = int(os.getenv("REEL_SUB_OUTLINE", "3"))
-            sub_shadow = int(os.getenv("REEL_SUB_SHADOW", "1"))
-
-            srt_escaped = srt_path.replace("\\", "/").replace(":", "\\\\:")
-            vf += (
-                f",subtitles='{srt_escaped}'"
-                f":force_style='FontName={sub_font},FontSize={sub_size},"
-                f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00202020,"
-                f"BackColour=&H90000000,Bold=1,Alignment=2,WrapStyle=2,"
-                f"BorderStyle=3,MarginL={sub_margin_h},MarginR={sub_margin_h},"
-                f"MarginV={sub_margin_v},Outline={sub_outline},Shadow={sub_shadow}'"
-            )
 
     # ── Build command ─────────────────────────────────────────
     if not ffmpeg_bin:
@@ -794,20 +1382,28 @@ def ffmpeg_node(state: ReelState) -> ReelState:
 
     cmd = [ffmpeg_bin, "-y"]
 
+    has_voice = _has_usable_audio(voice_audio)
+    has_music = _has_usable_audio(music_path)
+    if state.get("audio_enabled", True) and not has_voice:
+        msg = "Narration was requested but no usable voice audio was generated"
+        console.print(f"[red]✗ {msg}[/red]")
+        return {
+            **state,
+            "errors": state.get("errors", []) + [f"ffmpeg: {msg}"],
+            "current_step": "ffmpeg_failed",
+        }
+
     # Inputs
     cmd += ["-stream_loop", "-1", "-i", bg_video]   # loop background
-    if voice_audio and Path(voice_audio).exists():
+    if has_voice:
         cmd += ["-i", voice_audio]
-    if music_path and Path(music_path).exists():
+    if has_music:
         cmd += ["-i", music_path]
 
     # Video filter
     cmd += ["-vf", vf]
 
     # Audio mixing
-    has_voice = voice_audio and Path(voice_audio).exists()
-    has_music = music_path and Path(music_path).exists()
-
     if has_voice and has_music:
         cmd += [
             "-filter_complex",
@@ -925,11 +1521,27 @@ def _escape_drawtext(text: str) -> str:
     """Escape text for FFmpeg drawtext filter."""
     return (
         text
+        .replace("'", "\u2019")
         .replace("\\", r"\\")
         .replace(":", r"\:")
-        .replace("'", r"\'")
         .replace("%", r"\%")
     )
+
+
+def _escape_fontfile(path: str) -> str:
+    return path.replace("\\", "/").replace(":", "\\:")
+
+
+def _resolve_fontfile() -> str:
+    fontfile = os.getenv("REEL_FONT_FILE", "").strip()
+    if fontfile:
+        return fontfile
+    if os.name == "nt":
+        win_dir = os.environ.get("WINDIR", "C:\\Windows")
+        candidate = os.path.join(win_dir, "Fonts", "arial.ttf")
+        if Path(candidate).exists():
+            return candidate
+    return ""
 
 
 def _get_segment_type(index: int, total: int, text: str) -> str:
@@ -1111,6 +1723,8 @@ def _build_layered_text(
     size = style["size"]
     color = style["color"]
     y_pos = style["y_pos"]
+    fontfile = _resolve_fontfile()
+    font_arg = f":fontfile='{_escape_fontfile(fontfile)}'" if fontfile else f":font='{font}'"
 
     # Get animation expressions
     alpha_expr, x_expr, y_expr = _get_pro_animation_expressions(
@@ -1121,7 +1735,7 @@ def _build_layered_text(
     if style.get("box") and TextStyle.BOX_ENABLED:
         layers += (
             f",drawtext=text='{text}'"
-            f":font='{font}'"
+            f"{font_arg}"
             f":fontsize={size}"
             f":fontcolor={TextStyle.BOX_COLOR}"
             f":box=1"
@@ -1147,7 +1761,7 @@ def _build_layered_text(
 
             layers += (
                 f",drawtext=text='{text}'"
-                f":font='{font}'"
+                f"{font_arg}"
                 f":fontsize={size}"
                 f":fontcolor={TextStyle.SHADOW_COLOR}"
                 f":x='{shadow_x}'"
@@ -1159,7 +1773,7 @@ def _build_layered_text(
     # Layer 3: Text outline/border for contrast
     layers += (
         f",drawtext=text='{text}'"
-        f":font='{font}'"
+        f"{font_arg}"
         f":fontsize={size}"
         f":fontcolor={color}"
         f":borderw={TextStyle.BORDER_WIDTH}"
@@ -1173,7 +1787,7 @@ def _build_layered_text(
     # Layer 4: Main text (clean, on top)
     layers += (
         f",drawtext=text='{text}'"
-        f":font='{font}'"
+        f"{font_arg}"
         f":fontsize={size}"
         f":fontcolor={color}"
         f":x={x_expr}"

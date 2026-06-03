@@ -29,13 +29,15 @@ def generate(
     duration: int = typer.Option(30, "--duration", "-d", help="Duration in seconds (15-60)"),
     language: str = typer.Option("english", "--language", "-l", help="Language for TTS"),
     renderer: str = typer.Option(os.getenv("REEL_RENDERER", "auto"), "--renderer", "-r", help="auto | hybrid | ffmpeg"),
+    image_source: str = typer.Option(os.getenv("REEL_IMAGE_SOURCE", "auto"), "--image-source", help="auto | google | tavily | none"),
+    image_query: str = typer.Option("", "--image-query", help="Override image search query"),
     skip_audio: bool = typer.Option(False, "--skip-audio", help="Render without narration audio"),
     no_video: bool = typer.Option(False, "--no-video", help="Skip video download (script only)"),
 ):
     """🎬 Generate an AI-powered short-form video reel."""
 
     from graph import reel_graph
-    from state import create_initial_state, VALID_RENDERERS, VALID_STYLES
+    from state import create_initial_state, VALID_RENDERERS, VALID_STYLES, VALID_IMAGE_SOURCES
 
     console.print(Panel.fit(
         f"[bold magenta]🚀 AI Reel Generator[/bold magenta]\n"
@@ -66,6 +68,10 @@ def generate(
         console.print(f"[red]✗ Invalid renderer '{renderer}'. Must be one of: {', '.join(VALID_RENDERERS)}[/red]")
         raise typer.Exit(1)
 
+    if image_source.lower() not in VALID_IMAGE_SOURCES:
+        console.print(f"[red]✗ Invalid image source '{image_source}'. Must be one of: {', '.join(VALID_IMAGE_SOURCES)}[/red]")
+        raise typer.Exit(1)
+
     initial_state = create_initial_state(
         topic=topic,
         style=style,
@@ -73,6 +79,8 @@ def generate(
         language=language,
         renderer=renderer,
         audio_enabled=not skip_audio,
+        image_source=image_source,
+        image_query=image_query,
     )
 
     # Run the pipeline

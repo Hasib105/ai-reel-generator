@@ -15,6 +15,6 @@ class ScriptOutput(BaseModel):
     caption: str = Field(description="Instagram caption (1-2 sentences, engaging)")
     hashtags: list[str] = Field(description="List of exactly 8-10 engaging hashtags")
     cta: str = Field(description="Call-to-action line (e.g. Follow for more, Comment below, etc.)")
-    video_query: str = Field(description="3-word Pexels search query for background video (e.g. 'technology future city')")
+    video_query: str = Field(description="Short image search query for background visuals (e.g. 'ancient islamic history')")
     motion_style: str = Field(description="One of: cinematic_drift, punch_zoom, smooth_parallax, energetic_sway, static_lock")
     background_style: str = Field(description="One of: neural_grid, floating_cards, code_stream, news_wall, cinematic_glow, playful_shapes, minimal_mesh")

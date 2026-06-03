@@ -27,12 +27,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from graph import reel_graph
-from state import ReelState, create_initial_state, VALID_RENDERERS, VALID_STYLES
+from state import ReelState, create_initial_state, VALID_RENDERERS, VALID_STYLES, VALID_IMAGE_SOURCES
 from nodes import _resolve_ffmpeg_executable
 
 app = FastAPI(
     title="AI Reel Generator",
-    description="Generate viral short-form video scripts and reels using Gemini + LangGraph + Tavily",
+    description="Generate short-form reels using Groq, Gemini, LangGraph, image search, and FFmpeg",
     version="1.0.0",
 )
 
@@ -62,6 +62,8 @@ class ReelRequest(BaseModel):
     language: str = Field("english", example="english")
     renderer: str = Field(os.getenv("REEL_RENDERER", "auto"), example="auto")
     audio_enabled: bool = Field(True, example=True)
+    image_source: str = Field(os.getenv("REEL_IMAGE_SOURCE", "auto"), example="auto")
+    image_query: str = Field("", example="")
 
     @field_validator("style")
     @classmethod
@@ -77,6 +79,14 @@ class ReelRequest(BaseModel):
         normalized = v.lower().strip()
         if normalized not in VALID_RENDERERS:
             raise ValueError(f"renderer must be one of: {', '.join(VALID_RENDERERS)}")
+        return normalized
+
+    @field_validator("image_source")
+    @classmethod
+    def validate_image_source(cls, v: str) -> str:
+        normalized = v.lower().strip()
+        if normalized not in VALID_IMAGE_SOURCES:
+            raise ValueError(f"image_source must be one of: {', '.join(VALID_IMAGE_SOURCES)}")
         return normalized
 
 class JobStatus(BaseModel):
@@ -112,6 +122,8 @@ async def run_pipeline(job_id: str, request: ReelRequest):
         language=request.language,
         renderer=request.renderer,
         audio_enabled=request.audio_enabled,
+        image_source=request.image_source,
+        image_query=request.image_query,
     )
 
     try:
@@ -158,6 +170,7 @@ async def health():
     return {
         "status": "ok",
         "gemini_key": bool(os.getenv("GOOGLE_API_KEY")),
+        "groq_key": bool(os.getenv("GROQ_API_KEY")),
         "tavily_key": bool(os.getenv("TAVILY_API_KEY")),
         "ffmpeg_available": bool(ffmpeg_path),
         "moviepy_available": importlib.util.find_spec("moviepy") is not None,
