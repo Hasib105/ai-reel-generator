@@ -26,7 +26,7 @@ console = Console()
 @app.command()
 def generate(
     topic: str = typer.Option(..., "--topic", "-t", help="Reel topic"),
-    style: str = typer.Option("viral", "--style", "-s", help="viral | educational | storytelling"),
+    style: str = typer.Option("viral", "--style", "-s", help="viral | educational | storytelling | history"),
     duration: int = typer.Option(30, "--duration", "-d", help="Duration in seconds (15-60)"),
     language: str = typer.Option("english", "--language", "-l", help="Language for TTS"),
     renderer: str = typer.Option(os.getenv("REEL_RENDERER", "auto"), "--renderer", "-r", help="auto | hybrid | ffmpeg"),
@@ -102,14 +102,28 @@ def generate(
     if final.get("selected_news_topic"):
         table.add_row("[bold]News Topic[/bold]", f"[cyan]{final.get('selected_news_topic')}[/cyan]")
     table.add_row("[bold]Hook[/bold]",   f"[cyan]{final.get('hook', 'N/A')}[/cyan]")
-    table.add_row("[bold]Script[/bold]", final.get('script', 'N/A')[:100] + "...")
+    script_text = final.get("script") or "N/A"
+    table.add_row("[bold]Script[/bold]", script_text[:100] + ("..." if len(script_text) > 100 else ""))
     table.add_row("[bold]CTA[/bold]",    f"[yellow]{final.get('cta', 'N/A')}[/yellow]")
     table.add_row("[bold]Motion[/bold]", f"[magenta]{final.get('motion_style', 'auto')}[/magenta]")
     table.add_row("[bold]Renderer[/bold]", f"[green]{final.get('render_pipeline', 'unknown')}[/green]")
-    table.add_row("[bold]Audio[/bold]", "on" if final.get("audio_enabled", True) else "off")
+    table.add_row("[bold]Audio[/bold]", "embedded in video" if final.get("audio_enabled", True) else "off")
+    if final.get("voice_audio_path"):
+        table.add_row("[bold]Voice File[/bold]", final.get("voice_audio_path", "N/A"))
+    if final.get("image_paths"):
+        table.add_row("[bold]Images[/bold]", f"{len(final.get('image_paths', []))} from {final.get('image_source', 'auto')}")
     table.add_row("[bold]Caption[/bold]", final.get('caption', 'N/A'))
     table.add_row("[bold]Hashtags[/bold]", " ".join([f"#{h}" for h in final.get('hashtags', [])]))
     console.print(table)
+
+    narration_parts = [
+        final.get("hook", "").strip(),
+        final.get("script", "").strip(),
+        final.get("cta", "").strip(),
+    ]
+    narration_text = "\n\n".join(part for part in narration_parts if part)
+    if narration_text:
+        console.print(Panel(narration_text, title="Generated Narration Text", border_style="cyan"))
 
     if final.get("output_path"):
         console.print(f"\n[bold green]🎬 Reel saved:[/bold green] {final['output_path']}")

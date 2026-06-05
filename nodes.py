@@ -23,6 +23,8 @@ import hashlib
 import math
 import textwrap
 import time
+import asyncio
+import threading
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
@@ -36,8 +38,9 @@ from config import settings
 from models import NewsSelectionOutput, ScriptOutput
 from motion_graphics import (
     create_motion_background_video,
+    slugify,
 )
-from state import ReelState
+from state import ReelState, VALID_STYLES
 
 console = Console()
 
@@ -61,6 +64,15 @@ def _normalize_image_source(state: ReelState) -> str:
     if raw not in {"auto", "google", "tavily", "none"}:
         return "auto"
     return raw
+
+
+def _contains_bangla_text(value: str) -> bool:
+    return any("\u0980" <= ch <= "\u09ff" for ch in value or "")
+
+
+def _is_bangla_language(state: ReelState) -> bool:
+    language = str(state.get("language", "english") or "english").lower().strip()
+    return language in {"bangla", "bengali", "bn", "bn-bd"} or _contains_bangla_text(str(state.get("topic", "")))
 
 
 def _text_overlays_enabled() -> bool:
@@ -349,7 +361,7 @@ def create_image_slideshow_video(
         output_path,
     ]
 
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(f"Image slideshow render failed: {stderr[-500:]}")
@@ -746,10 +758,22 @@ def script_node(state: ReelState) -> ReelState:
         "news":         "Report it like a breaking news segment. Fast-paced, factual, urgent.",
         "comedy":       "Make it funny, lighthearted, and engaging. Use humor and wit.",
         "motivational": "Inspire the viewer. Use strong, empowering, and uplifting language.",
+        "history":      "Explain the topic as a chronological, respectful, fact-driven historical mini documentary.",
         "auto":         "Analyze the topic and choose the absolute best style (e.g. viral, educational).",
     }
     style_hint = style_instructions.get(state.get("style", "auto"), style_instructions["auto"])
     duration = state.get('duration', 30)
+    language = state.get("language", "English")
+    language_rules = ""
+    if _is_bangla_language(state):
+        language_rules = """
+BANGLA OUTPUT RULES:
+- Write the hook, script, segment text, voiceover, caption, CTA, and hashtags in Bangla/Bengali script.
+- If the topic is historical, use a short documentary flow: curiosity hook, timeline, conflict, turning point, result, closing.
+- Keep dates, names, and places factual. Do not invent exact dates or casualty numbers when research context does not support them.
+- Use natural Bengali narration with clear pauses and short sentences that sound good in TTS.
+- Keep the image/video search query concise and directly related to the historical subject.
+"""
 
     prompt = f"""
 You are an expert short-form video scriptwriter AND motion-graphics director for Instagram Reels and TikTok.
@@ -759,7 +783,8 @@ RESEARCH CONTEXT:
 
 TASK: Create a {duration}-second reel with PRECISE scene-by-scene timing.
 Style: {state.get('style', 'viral')} — {style_hint}
-Language: {state.get('language', 'English')}
+Language: {language}
+{language_rules}
 
 CRITICAL RULES FOR SEGMENTS:
 1. The FIRST segment is always the hook (duration ~3 seconds, animation "zoom_in" or "pop")
@@ -865,7 +890,19 @@ REQUIRED JSON SCHEMA:
     # Build legacy subtitles from segments for SRT compatibility
     subtitles = _segments_to_subtitles(segments)
 
-    chosen_style = data.get("suggested_style", state.get("style", "viral"))
+    chosen_style = str(data.get("suggested_style", state.get("style", "viral")) or "viral").lower().strip()
+    style_aliases = {
+        "historical": "history",
+        "documentary": "history",
+    }
+    chosen_style = style_aliases.get(chosen_style, chosen_style)
+    if chosen_style not in VALID_STYLES:
+        chosen_style = state.get("style", "auto")
+    hashtags = []
+    for tag in data.get("hashtags", []) or []:
+        clean_tag = str(tag).strip().lstrip("#").replace(" ", "_")
+        if clean_tag:
+            hashtags.append(clean_tag)
 
     console.print(f"[green]✓ Hook: {data.get('hook', '')[:60]}...[/green]")
     console.print(f"[green]✓ Style chosen: {chosen_style}[/green]")
@@ -886,7 +923,7 @@ REQUIRED JSON SCHEMA:
         "segments": segments,
         "subtitles": subtitles,
         "caption": data.get("caption", ""),
-        "hashtags": data.get("hashtags", []),
+        "hashtags": hashtags,
         "cta": data.get("cta", "Follow for more!"),
         "video_query": data.get("video_query", state["topic"]),
         "motion_style": data.get("motion_style", ""),
@@ -1061,12 +1098,141 @@ def _repair_subtitle_spacing(text: str) -> str:
 
 
 # ─────────────────────────────────────────────────────────────
-# 3. TTS NODE  (Groq Orpheus with Gemini fallback)
+# 3. TTS NODE  (Edge Bangla TTS, Groq Orpheus, Gemini fallback)
 # ─────────────────────────────────────────────────────────────
 
 def _supports_groq_tts(state: ReelState) -> bool:
     language = str(state.get("language", "english") or "english").lower().strip()
     return bool(settings.groq_api_key and language in {"english", "en", "arabic", "ar"})
+
+
+def _supports_edge_tts(state: ReelState) -> bool:
+    enabled = os.getenv("EDGE_TTS_ENABLED", "true").lower().strip() in {"1", "true", "yes", "on"}
+    return enabled and _is_bangla_language(state)
+
+
+def _keep_intermediate_audio() -> bool:
+    return os.getenv("REEL_KEEP_INTERMEDIATE_AUDIO", "false").lower().strip() in {"1", "true", "yes", "on"}
+
+
+def _keep_intermediate_video() -> bool:
+    return os.getenv("REEL_KEEP_INTERMEDIATE_VIDEO", "false").lower().strip() in {"1", "true", "yes", "on"}
+
+
+def _cleanup_embedded_voice_audio(path: str | None) -> str | None:
+    """Delete the temporary narration file after it has been embedded in the MP4."""
+    if not path or _keep_intermediate_audio():
+        return path
+    try:
+        Path(path).unlink(missing_ok=True)
+        console.print("[dim]Temporary narration audio embedded into reel and cleaned up[/dim]")
+    except OSError as exc:
+        console.print(f"[yellow]⚠ Could not remove temporary narration audio: {exc}[/yellow]")
+        return path
+    return None
+
+
+def _cleanup_intermediate_background(path: str | None, output_dir: Path) -> str | None:
+    """Delete generated background videos so users do not open silent intermediates."""
+    if not path or _keep_intermediate_video():
+        return path
+    try:
+        bg_path = Path(path).resolve()
+        out_path = output_dir.resolve()
+    except OSError:
+        return path
+    allowed_names = {"background.mp4", "background_images.mp4"}
+    if bg_path.parent != out_path or bg_path.name not in allowed_names:
+        return path
+    try:
+        bg_path.unlink(missing_ok=True)
+        console.print("[dim]Temporary silent background video cleaned up[/dim]")
+    except OSError as exc:
+        console.print(f"[yellow]⚠ Could not remove temporary background video: {exc}[/yellow]")
+        return path
+    return None
+
+
+def _run_async_blocking(coro):
+    """Run an async coroutine from sync code, even if a loop is already active."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    result: dict[str, object] = {}
+
+    def runner():
+        try:
+            result["value"] = asyncio.run(coro)
+        except BaseException as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join()
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
+
+
+def _edge_tts_wav(text: str, state: ReelState) -> bytes:
+    """Generate a WAV narration clip with Microsoft Edge TTS."""
+    try:
+        import edge_tts
+    except ImportError as exc:
+        raise RuntimeError("edge-tts is not installed. Run: uv sync") from exc
+
+    ffmpeg_bin = _resolve_ffmpeg_executable()
+    if not ffmpeg_bin:
+        raise RuntimeError("FFmpeg is required to convert Edge TTS audio")
+
+    wav_chunks: list[bytes] = []
+    chunks = _split_tts_text(text, max_chars=650)
+    if not chunks:
+        raise RuntimeError("No text provided for Edge TTS")
+
+    for chunk in chunks:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            mp3_path = Path(tmp_dir) / "edge_tts.mp3"
+            wav_path = Path(tmp_dir) / "edge_tts.wav"
+
+            async def save_mp3():
+                communicate = edge_tts.Communicate(
+                    chunk,
+                    settings.edge_tts_voice,
+                    rate=settings.edge_tts_rate,
+                    volume=settings.edge_tts_volume,
+                )
+                await communicate.save(str(mp3_path))
+
+            _run_async_blocking(save_mp3())
+            if not mp3_path.exists() or mp3_path.stat().st_size == 0:
+                raise RuntimeError("Edge TTS returned empty audio")
+
+            result = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(mp3_path),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(settings.gemini_tts_sample_rate),
+                    str(wav_path),
+                ],
+                capture_output=True,
+                timeout=120,
+            )
+            if result.returncode != 0:
+                stderr = (result.stderr or result.stdout or b"").decode("utf-8", errors="ignore")
+                raise RuntimeError(f"Edge TTS conversion failed: {stderr[-300:]}")
+            if not wav_path.exists() or wav_path.stat().st_size <= 44:
+                raise RuntimeError("Edge TTS conversion returned empty WAV audio")
+            wav_chunks.append(wav_path.read_bytes())
+
+    return _combine_wav_chunks(wav_chunks)
 
 
 def _split_tts_text(text: str, max_chars: int = 200) -> list[str]:
@@ -1198,6 +1364,8 @@ def _windows_sapi_tts_wav(text: str) -> bytes:
             [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             env=env,
         )
@@ -1237,15 +1405,26 @@ def tts_node(state: ReelState) -> ReelState:
     output_dir.mkdir(parents=True, exist_ok=True)
     voice_path = str(output_dir / "voice.wav")
 
-    use_groq = _supports_groq_tts(state)
+    use_edge = _supports_edge_tts(state)
+    use_groq = False if use_edge else _supports_groq_tts(state)
     use_gemini = True
-    provider_name = "Groq Orpheus" if use_groq else "Gemini TTS"
-    if settings.groq_api_key and not use_groq:
+    provider_name = "Edge TTS" if use_edge else ("Groq Orpheus" if use_groq else "Gemini TTS")
+    if use_edge:
+        console.print(f"[dim]Using Edge Bengali voice: {settings.edge_tts_voice}[/dim]")
+    if settings.groq_api_key and not use_groq and not use_edge:
         console.print("[yellow]⚠ Groq TTS does not support this language, using Gemini TTS[/yellow]")
-    client = genai.Client(api_key=settings.google_api_key or os.getenv("GOOGLE_API_KEY"))
+    client = None
 
     def synthesize(text: str) -> bytes:
-        nonlocal use_groq, use_gemini, provider_name
+        nonlocal use_edge, use_groq, use_gemini, provider_name, client
+        if use_edge:
+            try:
+                return _edge_tts_wav(text, state)
+            except Exception as e:
+                use_edge = False
+                use_groq = _supports_groq_tts(state)
+                provider_name = "Groq Orpheus" if use_groq else "Gemini TTS"
+                console.print(f"[yellow]⚠ Edge TTS unavailable ({e}), using {provider_name}[/yellow]")
         if use_groq:
             try:
                 return _groq_tts_wav(text, state)
@@ -1255,6 +1434,8 @@ def tts_node(state: ReelState) -> ReelState:
                 console.print(f"[yellow]⚠ Groq Orpheus unavailable ({e}), using Gemini TTS[/yellow]")
         if use_gemini:
             try:
+                if client is None:
+                    client = genai.Client(api_key=settings.google_api_key or os.getenv("GOOGLE_API_KEY"))
                 return _gemini_tts_wav(client, text)
             except Exception as e:
                 use_gemini = False
@@ -1298,7 +1479,7 @@ def tts_node(state: ReelState) -> ReelState:
             continue
             
         try:
-            if not use_groq:
+            if not use_groq and not use_edge:
                 time.sleep(2)
             for retry in range(3):
                 try:
@@ -1306,7 +1487,7 @@ def tts_node(state: ReelState) -> ReelState:
                     break
                 except Exception as e:
                     if "429" in str(e) and retry < 2:
-                        retry_delay = 5 if use_groq else 60
+                        retry_delay = 5 if (use_groq or use_edge) else 60
                         console.print(f"  [dim]Rate limit hit. Waiting {retry_delay}s before retry...[/dim]")
                         time.sleep(retry_delay)
                     else:
@@ -1611,7 +1792,7 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     output_dir = Path(os.getenv("OUTPUT_DIR", "./output"))
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    topic_slug = re.sub(r"[^a-z0-9]+", "_", state["topic"].lower())[:30]
+    topic_slug = slugify(str(state.get("topic", "reel")))
     output_path = str(output_dir / f"reel_{topic_slug}.mp4")
 
     bg_video    = state.get("background_video_path", "")
@@ -1680,14 +1861,29 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     cmd += ["-vf", vf]
 
     # Audio mixing
+    audio_sample_rate = os.getenv("REEL_AUDIO_SAMPLE_RATE", "48000")
+    audio_channels = os.getenv("REEL_AUDIO_CHANNELS", "2")
+    voice_volume = os.getenv("REEL_VOICE_VOLUME", "2.0")
+    loudnorm_i = os.getenv("REEL_AUDIO_LOUDNORM_I", "-16")
+    audio_finish_filter = (
+        f"loudnorm=I={loudnorm_i}:TP=-1.5:LRA=11,"
+        f"aresample={audio_sample_rate},"
+        f"aformat=sample_rates={audio_sample_rate}:channel_layouts=stereo"
+    )
+
     if has_voice and has_music:
         cmd += [
             "-filter_complex",
-            "[1:a]volume=1.0[voice];[2:a]volume=0.15[music];[voice][music]amix=inputs=2:duration=first[aout]",
+            (
+                f"[1:a]volume={voice_volume}[voice];"
+                "[2:a]volume=0.15[music];"
+                "[voice][music]amix=inputs=2:duration=first,"
+                f"{audio_finish_filter}[aout]"
+            ),
             "-map", "0:v", "-map", "[aout]",
         ]
     elif has_voice:
-        cmd += ["-map", "0:v", "-map", "1:a"]
+        cmd += ["-map", "0:v", "-map", "1:a", "-af", f"volume={voice_volume},{audio_finish_filter}"]
     else:
         cmd += ["-an"]
 
@@ -1699,6 +1895,8 @@ def ffmpeg_node(state: ReelState) -> ReelState:
         "-crf", "23",
         "-c:a", "aac",
         "-b:a", "128k",
+        "-ar", audio_sample_rate,
+        "-ac", audio_channels,
         "-r", str(fps),
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
@@ -1709,7 +1907,7 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     console.print(f"[dim]Running: {' '.join(cmd[:8])}...[/dim]")
 
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     except FileNotFoundError:
         msg = "FFmpeg executable is not available on this machine"
         console.print(f"[red]✗ {msg}[/red]")
@@ -1729,12 +1927,16 @@ def ffmpeg_node(state: ReelState) -> ReelState:
         }
 
     console.print(f"[green]✓ Reel exported → {output_path}[/green]")
+    voice_audio_path = _cleanup_embedded_voice_audio(voice_audio if has_voice else None)
+    background_video_path = _cleanup_intermediate_background(bg_video, output_dir)
 
     return {
         **state,
         "motion_style": motion_style,
         "render_pipeline": "ffmpeg",
         "output_path": output_path,
+        "background_video_path": background_video_path,
+        "voice_audio_path": voice_audio_path,
         "current_step": "ffmpeg_done",
     }
 

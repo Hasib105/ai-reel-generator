@@ -73,7 +73,7 @@ Optional model settings (already set in `.env.example` defaults):
 - `GROQ_TTS_MODEL=canopylabs/orpheus-v1-english`
 - `GEMINI_STT_MODEL=gemini-2.5-flash-preview`
 
-Groq Orpheus narration falls back to Gemini TTS, then local Windows narration when cloud TTS is unavailable.
+Bangla/Bengali narration uses Microsoft Edge TTS by default with `bn-BD-PradeepNeural`, then falls back to Gemini TTS and local Windows narration if needed. English narration still uses Groq Orpheus first.
 
 Latest news settings:
 - `LATEST_NEWS_QUERY=top latest breaking news today from reliable news outlets`
@@ -94,6 +94,9 @@ uv run main.py generate --topic "Top 5 AI tools for designers" --style education
 # Different styles
 uv run main.py generate --topic "5 Python tricks" --style educational --duration 45
 uv run main.py generate --topic "My startup failure story" --style storytelling --duration 60
+
+# Bangla history reel: Bangla topic → Bangla script text → Edge TTS audio → image slideshow
+uv run main.py generate --topic "বাংলাদেশের স্বাধীনতার ইতিহাস" --style history --duration 45 --image-source tavily
 
 # Use Tavily Image slideshow background (uses Tavily API key)
 uv run main.py generate --topic "Bangla Islamic history" --style educational --duration 45 --language bangla --image-source tavily
@@ -184,6 +187,7 @@ print(result)
 | `viral` | Social media growth | Shock / controversy |
 | `educational` | Authority building | Surprising fact |
 | `storytelling` | Personal brand | Emotional tension |
+| `history` | Historical explainers | Documentary curiosity |
 
 ---
 

@@ -57,7 +57,7 @@ JOB_RETENTION_HOURS = int(os.getenv("JOB_RETENTION_HOURS", "24"))
 
 class ReelRequest(BaseModel):
     topic: str = Field(..., example="How AI is replacing jobs in 2025")
-    style: str = Field("viral", example="viral")          # viral | educational | storytelling
+    style: str = Field("viral", example="viral")          # viral | educational | storytelling | history
     duration: int = Field(30, ge=15, le=60, example=30)   # seconds
     language: str = Field("english", example="english")
     renderer: str = Field(os.getenv("REEL_RENDERER", "auto"), example="auto")
@@ -104,6 +104,9 @@ class JobStatus(BaseModel):
     motion_style: Optional[str] = None
     render_pipeline: Optional[str] = None
     audio_enabled: Optional[bool] = None
+    image_source: Optional[str] = None
+    image_urls: Optional[list] = None
+    image_paths: Optional[list] = None
     selected_news_topic: Optional[str] = None
     news_sources: Optional[list] = None
     caption: Optional[str] = None
@@ -149,10 +152,14 @@ async def run_pipeline(job_id: str, request: ReelRequest):
                 "output_path": final_state.get("output_path"),
                 "thumbnail_path": final_state.get("thumbnail_path"),
                 "motion_graphics_path": final_state.get("motion_graphics_path"),
+                "voice_audio_path": final_state.get("voice_audio_path"),
                 "script_preview": final_state.get("hook", "") + " " + final_state.get("script", "")[:150],
                 "motion_style": final_state.get("motion_style"),
                 "render_pipeline": final_state.get("render_pipeline"),
                 "audio_enabled": final_state.get("audio_enabled", True),
+                "image_source": final_state.get("image_source"),
+                "image_urls": final_state.get("image_urls", []),
+                "image_paths": final_state.get("image_paths", []),
                 "selected_news_topic": final_state.get("selected_news_topic"),
                 "news_sources": final_state.get("news_sources", []),
                 "caption": final_state.get("caption"),
@@ -184,6 +191,8 @@ async def health():
         "tavily_key": bool(os.getenv("TAVILY_API_KEY")),
         "ffmpeg_available": bool(ffmpeg_path),
         "moviepy_available": importlib.util.find_spec("moviepy") is not None,
+        "edge_tts_available": importlib.util.find_spec("edge_tts") is not None,
+        "edge_tts_voice": os.getenv("EDGE_TTS_VOICE", "bn-BD-PradeepNeural"),
         "default_renderer": os.getenv("REEL_RENDERER", "auto"),
         "latest_news_query": os.getenv("LATEST_NEWS_QUERY", ""),
     }
@@ -204,8 +213,12 @@ async def generate_reel(request: ReelRequest, background_tasks: BackgroundTasks)
             "output_path": None,
             "thumbnail_path": None,
             "motion_graphics_path": None,
+            "voice_audio_path": None,
             "render_pipeline": request.renderer,
             "audio_enabled": request.audio_enabled,
+            "image_source": request.image_source,
+            "image_urls": [],
+            "image_paths": [],
             "latest_news": request.latest_news,
             "selected_news_topic": None,
             "news_sources": [],
@@ -237,6 +250,9 @@ async def get_status(job_id: str):
             motion_style=job.get("motion_style"),
             render_pipeline=job.get("render_pipeline"),
             audio_enabled=job.get("audio_enabled"),
+            image_source=job.get("image_source"),
+            image_urls=job.get("image_urls"),
+            image_paths=job.get("image_paths"),
             selected_news_topic=job.get("selected_news_topic"),
             news_sources=job.get("news_sources"),
             caption=job.get("caption"),
@@ -283,6 +299,9 @@ async def get_script(job_id: str):
             "script": final.get("script"),
             "cta": final.get("cta"),
             "motion_style": final.get("motion_style"),
+            "image_source": final.get("image_source"),
+            "image_urls": final.get("image_urls"),
+            "image_paths": final.get("image_paths"),
             "selected_news_topic": final.get("selected_news_topic"),
             "news_sources": final.get("news_sources"),
             "caption": final.get("caption"),
@@ -320,7 +339,7 @@ async def delete_job(job_id: str):
             raise HTTPException(status_code=400, detail="Cannot delete a running job")
 
         # Optionally delete associated files
-        for path_key in ("output_path", "thumbnail_path", "motion_graphics_path"):
+        for path_key in ("output_path", "thumbnail_path", "motion_graphics_path", "voice_audio_path"):
             path = job.get(path_key)
             if path and Path(path).exists():
                 try:
@@ -355,7 +374,7 @@ async def cleanup_jobs():
         for job_id in to_remove:
             job = jobs[job_id]
             # Clean up files
-            for path_key in ("output_path", "thumbnail_path", "motion_graphics_path"):
+            for path_key in ("output_path", "thumbnail_path", "motion_graphics_path", "voice_audio_path"):
                 path = job.get(path_key)
                 if path and Path(path).exists():
                     try:

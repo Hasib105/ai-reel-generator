@@ -38,6 +38,18 @@ class Settings:
         return os.getenv("GROQ_TTS_VOICE", "hannah")
 
     @property
+    def edge_tts_voice(self) -> str:
+        return os.getenv("EDGE_TTS_VOICE", "bn-BD-PradeepNeural")
+
+    @property
+    def edge_tts_rate(self) -> str:
+        return os.getenv("EDGE_TTS_RATE", "+0%")
+
+    @property
+    def edge_tts_volume(self) -> str:
+        return os.getenv("EDGE_TTS_VOLUME", "+0%")
+
+    @property
     def gemini_model(self) -> str:
         return os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")
 

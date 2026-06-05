@@ -11,11 +11,24 @@ import operator
 
 
 # Valid style options
-VALID_STYLES = ("viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "auto")
+VALID_STYLES = ("viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "history", "auto")
 VALID_RENDERERS = ("auto", "hybrid", "ffmpeg")
 VALID_IMAGE_SOURCES = ("auto", "google", "tavily", "none")
-StyleType = Literal["viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "auto"]
+StyleType = Literal["viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "history", "auto"]
 RendererType = Literal["auto", "hybrid", "ffmpeg"]
+
+
+def _contains_bangla_text(value: str) -> bool:
+    return any("\u0980" <= ch <= "\u09ff" for ch in value or "")
+
+
+def _normalize_language(language: str, topic: str) -> str:
+    raw = (language or "english").lower().strip()
+    if raw in {"bangla", "bengali", "bn", "bn-bd"}:
+        return "bangla"
+    if raw in {"english", "en"} and _contains_bangla_text(topic):
+        return "bangla"
+    return raw
 
 
 class ReelState(TypedDict):
@@ -127,7 +140,7 @@ def create_initial_state(
         topic=topic,
         style=normalized_style,
         duration=clamped_duration,
-        language=language.lower().strip(),
+        language=_normalize_language(language, topic),
         renderer=normalized_renderer,
         audio_enabled=audio_enabled,
         image_source=normalized_image_source,

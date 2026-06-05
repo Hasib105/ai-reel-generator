@@ -137,7 +137,7 @@ def create_motion_background_video(
         "yuv420p",
         path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(f"Motion background generation failed: {stderr[-500:]}")
@@ -213,7 +213,7 @@ def render_topic_overlay(
         "qtrle",
         overlay_path.as_posix(),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(f"Topic overlay render failed: {stderr[-500:]}")
@@ -232,6 +232,7 @@ def assemble_with_moviepy(
     height = int(os.getenv("REEL_HEIGHT", "1920"))
     fps = int(os.getenv("REEL_FPS", "30"))
     music_volume = float(os.getenv("REEL_MUSIC_VOLUME", "0.10"))
+    voice_volume = float(os.getenv("REEL_VOICE_VOLUME", "1.6"))
     slug = slugify(str(state.get("topic", "reel")))
     draft_path = output_dir / f"reel_{slug}_draft.mp4"
 
@@ -251,7 +252,7 @@ def assemble_with_moviepy(
 
         audio_layers = []
         if voice_clip is not None:
-            audio_layers.append(trim_audio(voice_clip, duration))
+            audio_layers.append(set_volume(trim_audio(voice_clip, duration), voice_volume))
         if music_clip is not None:
             music_clip = loop_audio_if_needed(music_clip, duration)
             audio_layers.append(set_volume(trim_audio(music_clip, duration), music_volume))
@@ -307,11 +308,15 @@ def encode_delivery_copy(
         "aac",
         "-b:a",
         os.getenv("REEL_AUDIO_BITRATE", "192k"),
+        "-ar",
+        os.getenv("REEL_AUDIO_SAMPLE_RATE", "48000"),
+        "-ac",
+        os.getenv("REEL_AUDIO_CHANNELS", "2"),
         "-movflags",
         "+faststart",
         str(final_path),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(f"FFmpeg delivery encode failed: {stderr[-500:]}")
@@ -615,7 +620,13 @@ def wrap_topic_text(text: str, max_chars: int = 15) -> str:
 
 
 def slugify(value: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
+    chars = []
+    for ch in value.lower():
+        if ch.isalnum() or "\u0980" <= ch <= "\u09ff":
+            chars.append(ch)
+        else:
+            chars.append("_")
+    slug = re.sub(r"_+", "_", "".join(chars)).strip("_")
     return slug[:30] or "reel"
 
 
