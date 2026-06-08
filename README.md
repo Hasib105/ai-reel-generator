@@ -69,7 +69,7 @@ Required keys:
 Optional model settings (already set in `.env.example` defaults):
 - `GEMINI_MODEL=gemini-3.1-flash-lite-preview`
 - `GROQ_RESEARCH_MODEL=groq/compound-mini`
-- `GROQ_SCRIPT_MODEL=llama-3.3-70b-versatile`
+- `GROQ_SCRIPT_MODEL=openai/gpt-oss-120b`
 - `GROQ_TTS_MODEL=canopylabs/orpheus-v1-english`
 - `GEMINI_STT_MODEL=gemini-2.5-flash-preview`
 
@@ -110,48 +110,36 @@ uv run main.py generate --topic "latest technology news" --style news --latest-n
 
 ---
 
-## API Server
+## Web UI
+
+Start the Streamlit app:
 
 ```bash
-# Start the server
 uv run main.py serve
-
-# Or with uvicorn directly
-uv run uvicorn api:app --reload --port 8000
 ```
 
-### Endpoints
+Then visit:
 
-```
-POST /generate          Start a reel generation job
-GET  /status/{job_id}   Poll job progress
-GET  /download/{job_id} Download finished reel
-GET  /script/{job_id}   Get script, caption, hashtags
-GET  /jobs              List all jobs
-GET  /health            Health check
+```text
+http://localhost:8501
 ```
 
-### Example API call
+The UI supports three input modes:
 
-```bash
-# Start job
-curl -X POST http://localhost:8000/generate \
-  -H "Content-Type: application/json" \
-  -d '{"topic": "AI replacing designers", "style": "viral", "duration": 30}'
+| Mode | What you provide | What the app does |
+|------|------------------|-------------------|
+| Topic | A topic or latest-news query | Researches/scripts when API keys exist, otherwise uses a simple local script template |
+| Script | A complete narration script | Skips research/script generation, creates narration from your script, fetches images, and renders until the audio ends |
+| Audio | A narration audio file and its script/transcript | Skips research/script generation, uses AI to extract image-search keywords from your script/transcript, and renders until the uploaded audio ends |
 
-# Latest-news job
-curl -X POST http://localhost:8000/generate \
-  -H "Content-Type: application/json" \
-  -d '{"topic": "latest news", "style": "news", "latest_news": true, "news_query": "technology latest news today", "duration": 30, "image_source": "auto"}'
+Generated videos can be previewed in the browser and downloaded from the UI. Uploaded narration files are capped by `REEL_UPLOAD_MAX_MB` in `.env`.
 
-# → {"job_id": "a1b2c3d4", "status": "pending", ...}
+Turn on `Prefer AI images` in the UI to bias Google/Tavily image searches toward AI-generated vertical digital-art backgrounds.
 
-# Poll status
-curl http://localhost:8000/status/a1b2c3d4
+### Free Run Options
 
-# Download reel
-curl -O http://localhost:8000/download/a1b2c3d4
-```
+- Free locally: run `uv run main.py serve`, choose `Script` or `Audio`, and use your own narration content.
+- Free-ish public demos: this Docker/Streamlit app can be adapted for Hugging Face Spaces, Render, or Google Cloud Run. Check each provider's current CPU, memory, sleep, and billing limits before hosting long video jobs.
 
 ---
 
@@ -195,7 +183,7 @@ print(result)
 
 ```bash
 docker build -t ai-reel-generator .
-docker run -p 8000:8000 --env-file .env ai-reel-generator
+docker run -p 8501:8501 --env-file .env ai-reel-generator
 ```
 
 ---
@@ -205,7 +193,7 @@ docker run -p 8000:8000 --env-file .env ai-reel-generator
 ```
 ai_reel_generator/
 ├── main.py          ← CLI entry point
-├── api.py           ← FastAPI REST API
+├── streamlit_app.py ← Streamlit web UI
 ├── graph.py         ← LangGraph pipeline
 ├── nodes.py         ← Individual pipeline nodes
 ├── motion_graphics.py ← MoviePy + FFmpeg renderer
@@ -229,7 +217,7 @@ The render stage supports three modes:
 | `hybrid` | Require the local motion-graphics renderer and fail if `moviepy` is not installed |
 | `ffmpeg` | Use the legacy FFmpeg-only composition path |
 
-Set it with `--renderer hybrid` on the CLI, send `"renderer": "hybrid"` to the API, or set `REEL_RENDERER=hybrid` in `.env`.
+Set it with `--renderer hybrid` on the CLI, choose it in Streamlit, or set `REEL_RENDERER=hybrid` in `.env`.
 
 ---
 

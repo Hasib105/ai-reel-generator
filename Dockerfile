@@ -18,6 +18,6 @@ RUN mkdir -p output assets/music assets/backgrounds
 ENV PYTHONUNBUFFERED=1
 ENV OUTPUT_DIR=/app/output
 
-EXPOSE 8000
+EXPOSE 8501
 
-CMD ["python", "main.py", "serve", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "main.py", "serve", "--host", "0.0.0.0", "--port", "8501"]

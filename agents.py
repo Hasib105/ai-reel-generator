@@ -64,23 +64,11 @@ def critique_script(script: str, hook: str, target_duration: int) -> str:
     """Critique a reel script for virality, clarity, and length.
     Returns feedback and a score out of 10."""
     import google.generativeai as genai
+    from prompts import get_critique_prompt
     genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
     model = genai.GenerativeModel(settings.gemini_model)
 
-    prompt = f"""
-    Critique this {target_duration}-second reel script.
-    
-    Hook: {hook}
-    Script: {script}
-    
-    Score it 1-10 on:
-    - Hook strength (stops scrolling?)
-    - Clarity (easy to understand?)  
-    - Virality (would people share?)
-    - Pacing (right length?)
-    
-    Return JSON: {{"score": 8, "feedback": "...", "improvements": ["..."]}}
-    """
+    prompt = get_critique_prompt(target_duration, hook, script)
     resp = model.generate_content(prompt)
     return resp.text
 
@@ -107,22 +95,8 @@ def build_director_agent():
     tools = [research_topic, write_reel_script, critique_script]
     llm_with_tools = llm.bind_tools(tools)
 
-    system_prompt = """You are a viral content director specializing in short-form video reels.
-
-Your workflow for EVERY reel:
-1. First, use research_topic to get current facts about the topic
-2. Write a draft script mentally  
-3. Use critique_script to score it (aim for 8+/10)
-4. If score < 8, refine and critique again
-5. Use write_reel_script to save the final version
-
-Rules for great reels:
-- Hook must create INSTANT curiosity or shock (first 3 seconds decide everything)
-- Scripts should feel like a human talking, not a robot
-- Use pattern interrupts: "But here's the thing...", "Wait for it..."
-- End with urgency: "Before they take this down...", "Share this NOW"
-- Hashtags must mix viral (#fyp) with niche (#AIjobs) tags
-"""
+    from prompts import DIRECTOR_SYSTEM_PROMPT
+    system_prompt = DIRECTOR_SYSTEM_PROMPT
 
     def call_model(state: MessagesState):
         messages = [SystemMessage(content=system_prompt)] + state["messages"]
@@ -142,15 +116,10 @@ Rules for great reels:
 
 def run_director_agent(topic: str, style: str = "auto", duration: int = 30) -> dict:
     """Run the director agent and return structured script data."""
+    from prompts import get_director_user_prompt
 
     agent = build_director_agent()
-
-    user_message = f"""
-    Create a {duration}-second {style} Instagram Reel about: "{topic}"
-    
-    Follow your workflow: research → draft → critique → finalize.
-    Target a critique score of 8+/10 before submitting.
-    """
+    user_message = get_director_user_prompt(duration, style, topic)
 
     result = agent.invoke({"messages": [HumanMessage(content=user_message)]})
 

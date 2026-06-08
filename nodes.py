@@ -35,14 +35,29 @@ from google.genai import types
 from rich.console import Console
 
 from config import settings
-from models import NewsSelectionOutput, ScriptOutput
+from models import ImageQueryOutput, NewsSelectionOutput, ScriptOutput
 from motion_graphics import (
     create_motion_background_video,
     slugify,
 )
 from state import ReelState, VALID_STYLES
 
-console = Console()
+
+class SafeConsole(Console):
+    """Rich console that tolerates Windows terminals without UTF-8 output."""
+
+    def print(self, *objects, **kwargs):
+        encoding = getattr(self.file, "encoding", None) or "utf-8"
+        safe_objects = []
+        for obj in objects:
+            if isinstance(obj, str):
+                safe_objects.append(obj.encode(encoding, "replace").decode(encoding))
+            else:
+                safe_objects.append(obj)
+        super().print(*safe_objects, **kwargs)
+
+
+console = SafeConsole()
 
 
 def _resolve_ffmpeg_executable() -> str | None:
@@ -88,13 +103,93 @@ def _can_use_tavily_images() -> bool:
     return bool(os.getenv("TAVILY_API_KEY"))
 
 
+def _query_from_context_text(text: str, max_words: int = 10) -> str:
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if not clean:
+        return ""
+
+    words = re.findall(r"[\w\u0980-\u09ff]+", clean, flags=re.UNICODE)
+    stop_words = {
+        "the", "and", "for", "with", "this", "that", "from", "into", "your",
+        "you", "are", "was", "were", "will", "have", "has", "had", "but",
+        "not", "all", "can", "why", "how", "what", "when", "where", "then",
+        "now", "more", "about", "follow", "like", "share", "comment",
+    }
+    selected: list[str] = []
+    seen: set[str] = set()
+    for word in words:
+        normalized = word.lower()
+        if len(normalized) < 3 or normalized in stop_words or normalized in seen:
+            continue
+        selected.append(word)
+        seen.add(normalized)
+        if len(selected) >= max_words:
+            break
+    return " ".join(selected)
+
+
+def _ai_image_query_from_script(state: ReelState) -> str:
+    script_text = str(state.get("source_script") or "").strip()
+    if not script_text or not settings.groq_api_key:
+        return ""
+
+    try:
+        from prompts import get_image_query_prompt
+
+        chunks = _split_provided_script(script_text)[:8]
+        prompt = get_image_query_prompt(
+            topic=str(state.get("topic") or ""),
+            style=str(state.get("style") or "auto"),
+            script_text=script_text,
+            segment_lines=chunks,
+            prefer_ai=bool(state.get("prefer_ai_images")),
+            schema_json=json.dumps(ImageQueryOutput.model_json_schema(), ensure_ascii=False),
+        )
+        response = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {settings.groq_api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": settings.groq_script_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.2,
+                "max_completion_tokens": 500,
+            },
+            timeout=45,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Groq image query failed: {response.status_code} {response.text[:200]}")
+
+        raw = str(response.json().get("choices", [{}])[0].get("message", {}).get("content", "") or "").strip()
+        query = ImageQueryOutput.model_validate_json(raw).query.strip()
+        return query
+    except Exception as exc:
+        console.print(f"[yellow]Image keyword AI unavailable ({exc}); using local keyword fallback[/yellow]")
+        return ""
+
+
 def _resolve_image_query(state: ReelState) -> str:
     query = (state.get("image_search_query") or "").strip()
+    if query:
+        return query
+    query = (state.get("generated_image_query") or "").strip()
     if query:
         return query
     query = (state.get("video_query") or "").strip()
     if query:
         return query
+    script_query = _ai_image_query_from_script(state)
+    if script_query:
+        return script_query
+    script_context = _query_from_context_text(str(state.get("source_script") or ""))
+    if script_context:
+        return script_context
+    filename = Path(str(state.get("source_audio_filename") or "")).stem.strip()
+    if filename:
+        return filename.replace("_", " ").replace("-", " ")
     return str(state.get("topic", "")).strip()
 
 
@@ -434,28 +529,14 @@ def _news_context_block(state: ReelState) -> str:
 
 
 def _select_news_with_groq(query: str, results: list[dict]) -> NewsSelectionOutput:
+    from prompts import get_news_selection_prompt
     today = date.today().isoformat()
-    prompt = f"""
-You are a newsroom editor choosing ONE story for a short vertical news reel.
-
-Today is {today}. The user asked for today's latest news from various news sources.
-Pick exactly ONE specific, timely topic from the candidate stories below.
-
-Rules:
-- Prefer a story supported by more than one credible source or clearly important now.
-- Do not combine multiple unrelated stories.
-- Avoid vague topics like "latest news" or "global updates"; choose a concrete story.
-- Keep the topic short enough to become a video title.
-- Return only valid JSON matching the schema.
-
-User discovery query: {query}
-
-CANDIDATE STORIES:
-{_format_news_candidates(results, limit=10)}
-
-REQUIRED JSON SCHEMA:
-{json.dumps(NewsSelectionOutput.model_json_schema(), ensure_ascii=False)}
-"""
+    prompt = get_news_selection_prompt(
+        today_date=today,
+        query=query,
+        formatted_news_candidates=_format_news_candidates(results, limit=10),
+        schema_json=json.dumps(NewsSelectionOutput.model_json_schema(), ensure_ascii=False)
+    )
 
     response = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
@@ -512,13 +593,9 @@ def _tavily_latest_news(query: str, country: str) -> tuple[str, list[dict]]:
 
 
 def _groq_latest_news(query: str) -> tuple[NewsSelectionOutput, list[dict]]:
+    from prompts import get_groq_latest_news_prompt
     today = date.today().isoformat()
-    prompt = (
-        "Use web search to find today's latest news from multiple reliable news outlets. "
-        "Choose exactly ONE specific topic for a short video. "
-        "Return a JSON object with topic, summary, image_query, source_titles, and rationale. "
-        f"Today is {today}. Query: {query}"
-    )
+    prompt = get_groq_latest_news_prompt(today_date=today, query=query)
     response = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={
@@ -551,7 +628,7 @@ def _groq_latest_news(query: str) -> tuple[NewsSelectionOutput, list[dict]]:
 
 def news_topic_node(state: ReelState) -> ReelState:
     """When requested, discover today's news and choose exactly one topic."""
-    if not state.get("latest_news"):
+    if state.get("input_mode") in {"script", "audio"} or not state.get("latest_news"):
         return {**state, "current_step": "news_skipped"}
 
     query = (state.get("news_query") or settings.latest_news_query).strip() or settings.latest_news_query
@@ -651,6 +728,7 @@ def _build_research_summary(topic: str, answer: str, results: list[dict]) -> str
 
 def _groq_research(topic: str) -> tuple[str, list[dict]]:
     """Ask Groq Compound to research the topic using its built-in web search."""
+    from prompts import get_groq_research_prompt
     response = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={
@@ -662,11 +740,7 @@ def _groq_research(topic: str) -> tuple[str, list[dict]]:
             "messages": [
                 {
                     "role": "user",
-                    "content": (
-                        "Use one web search to find current, reliable facts about this topic. "
-                        "Return a brief factual summary for a short educational video and "
-                        f"include source citations where possible.\n\nTopic: {topic}"
-                    ),
+                    "content": get_groq_research_prompt(topic),
                 }
             ],
             "max_completion_tokens": 800,
@@ -704,6 +778,17 @@ def _tavily_research(topic: str) -> tuple[str, list[dict]]:
 
 def research_node(state: ReelState) -> ReelState:
     """Search the internet for current facts, with a Groq Compound fallback."""
+    input_mode = state.get("input_mode", "topic")
+    if input_mode in {"script", "audio"}:
+        label = "uploaded audio" if input_mode == "audio" else "provided script"
+        console.print(f"[cyan]Skipping research for {label} mode[/cyan]")
+        return {
+            **state,
+            "research_results": [],
+            "research_summary": f"Using {label}; no topic research requested.",
+            "current_step": "research_skipped",
+        }
+
     providers = []
     if os.getenv("TAVILY_API_KEY"):
         providers.append(("Tavily", _tavily_research))
@@ -743,11 +828,106 @@ def research_node(state: ReelState) -> ReelState:
 
 
 # ─────────────────────────────────────────────────────────────
-# 2. SCRIPT NODE  (Groq)
+# 2. SCRIPT NODE  (Provided script or Groq)
 # ─────────────────────────────────────────────────────────────
+
+def _split_provided_script(text: str, max_chars: int = 150) -> list[str]:
+    """Split user-provided narration into compact, readable chunks."""
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if not clean:
+        return []
+
+    sentences = [
+        part.strip()
+        for part in re.split(r"(?<=[.!?।])\s+", clean)
+        if part.strip()
+    ]
+    if not sentences:
+        sentences = [clean]
+
+    chunks: list[str] = []
+    for sentence in sentences:
+        if len(sentence) <= max_chars:
+            chunks.append(sentence)
+            continue
+        chunks.extend(textwrap.wrap(
+            sentence,
+            width=max_chars,
+            break_long_words=False,
+            break_on_hyphens=False,
+        ))
+    return [chunk.strip() for chunk in chunks if chunk.strip()]
+
+
+def _screen_text_from_chunk(chunk: str, max_words: int = 8) -> str:
+    words = re.sub(r"\s+", " ", chunk or "").strip().split()
+    return " ".join(words[:max_words]) if words else ""
+
+
+def _provided_script_segments(script_text: str) -> list[dict]:
+    animations = ["fade_in", "slide_up", "zoom_in", "pop", "typewriter", "scale_bounce"]
+    chunks = _split_provided_script(script_text)
+    segments = []
+    for idx, chunk in enumerate(chunks):
+        word_count = max(1, len(chunk.split()))
+        segments.append({
+            "text": _screen_text_from_chunk(chunk),
+            "voiceover": chunk,
+            "duration": max(2.0, min(6.0, word_count / 2.5)),
+            "animation": animations[idx % len(animations)],
+            "delay_before": 0.0,
+        })
+    return segments
+
+
+def _provided_script_state(state: ReelState, script_text: str) -> ReelState:
+    segments = _provided_script_segments(script_text)
+    subtitles = _segments_to_subtitles(segments)
+    chunks = _split_provided_script(script_text)
+    hook = chunks[0] if chunks else ""
+    body = " ".join(chunks[1:]).strip() if len(chunks) > 1 else script_text.strip()
+    image_query = _resolve_image_query(state)
+
+    return {
+        **state,
+        "hook": hook,
+        "script": body,
+        "segments": segments,
+        "subtitles": subtitles,
+        "caption": "",
+        "hashtags": [],
+        "cta": "",
+        "video_query": image_query,
+        "motion_style": state.get("motion_style") or "smooth_parallax",
+        "background_style": state.get("background_style") or "minimal_mesh",
+        "current_step": "script_provided",
+    }
 
 def script_node(state: ReelState) -> ReelState:
     """Use Groq to generate hook, script, structured segments with timing + animations."""
+    input_mode = state.get("input_mode", "topic")
+    if input_mode == "audio":
+        console.print("[cyan]Skipping script generation for uploaded audio mode[/cyan]")
+        return {
+            **state,
+            "hook": "",
+            "script": "",
+            "segments": [],
+            "subtitles": [],
+            "caption": "",
+            "hashtags": [],
+            "cta": "",
+            "video_query": _resolve_image_query(state),
+            "motion_style": state.get("motion_style") or "cinematic_drift",
+            "background_style": state.get("background_style") or "minimal_mesh",
+            "current_step": "script_audio_only",
+        }
+
+    source_script = str(state.get("source_script") or "").strip()
+    if input_mode == "script" and source_script:
+        console.print("[cyan]Using provided script without AI rewriting[/cyan]")
+        return _provided_script_state(state, source_script)
+
     console.print("[bold cyan]✍️  Generating script with Groq...[/bold cyan]")
 
     style_instructions = {
@@ -1389,9 +1569,69 @@ def _has_usable_audio(path: str | None) -> bool:
         return False
 
 
+def _resolve_ffprobe_executable() -> str | None:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        return ffprobe
+
+    ffmpeg = _resolve_ffmpeg_executable()
+    if ffmpeg:
+        candidate = Path(ffmpeg).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def _probe_audio_duration(path: str | None) -> float:
+    """Return media duration in seconds, using ffprobe with a pydub fallback."""
+    if not path:
+        return 0.0
+
+    ffprobe = _resolve_ffprobe_executable()
+    if ffprobe:
+        try:
+            result = subprocess.run(
+                [
+                    ffprobe,
+                    "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    path,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if result.returncode == 0:
+                return max(0.0, float((result.stdout or "").strip()))
+        except Exception:
+            pass
+
+    try:
+        from pydub import AudioSegment
+        return max(0.0, len(AudioSegment.from_file(path)) / 1000.0)
+    except Exception:
+        return 0.0
+
+
 def tts_node(state: ReelState) -> ReelState:
     """Convert the script to voice audio (WAV) and sync visual segments."""
     console.print("[bold cyan]🎙️  Converting script to voice...[/bold cyan]")
+
+    source_audio_path = state.get("source_audio_path")
+    if _has_usable_audio(source_audio_path):
+        audio_duration = _probe_audio_duration(source_audio_path)
+        duration = audio_duration or float(state.get("duration", 30) or 30)
+        console.print(f"[green]✓ Using uploaded audio → {source_audio_path} ({duration:.2f}s)[/green]")
+        return {
+            **state,
+            "audio_enabled": True,
+            "duration": duration,
+            "voice_audio_path": source_audio_path,
+            "current_step": "tts_uploaded",
+        }
 
     if not state.get("audio_enabled", True):
         console.print("[yellow]⚠ Audio disabled — skipping TTS and rendering a silent reel[/yellow]")
@@ -1457,8 +1697,9 @@ def tts_node(state: ReelState) -> ReelState:
         with open(voice_path, "wb") as f:
             f.write(audio_bytes)
 
+        audio_duration = _probe_audio_duration(voice_path) or float(state.get("duration", 30) or 30)
         console.print(f"[green]✓ Voice saved via {provider_name} → {voice_path}[/green]")
-        return {**state, "voice_audio_path": voice_path, "current_step": "tts_done"}
+        return {**state, "duration": audio_duration, "voice_audio_path": voice_path, "current_step": "tts_done"}
 
     # Process segment by segment to perfectly sync audio duration with visual duration
     out_frames = bytearray()
@@ -1540,8 +1781,7 @@ def tts_node(state: ReelState) -> ReelState:
         w.writeframes(out_frames)
 
     total_actual_duration = sum((float(seg.get("delay_before", 0.0)) + float(seg.get("duration", 0.0))) for seg in updated_segments)
-    # Add a small buffer to the total duration to prevent cutoff
-    state_duration = int(total_actual_duration + 1.0) 
+    state_duration = _probe_audio_duration(voice_path) or total_actual_duration
 
     # Re-build subtitles based on correctly sync'd audio times
     subtitles = _segments_to_subtitles(updated_segments)
@@ -1663,6 +1903,7 @@ def video_search_node(state: ReelState) -> ReelState:
                         **state,
                         "background_video_path": slideshow_path,
                         "image_source": source,
+                        "generated_image_query": query,
                         "image_urls": image_urls,
                         "image_paths": image_paths,
                         "current_step": "video_done",
@@ -1694,6 +1935,7 @@ def video_search_node(state: ReelState) -> ReelState:
         **state,
         "background_video_path": video_path,
         "image_source": image_source,
+        "generated_image_query": _resolve_image_query(state),
         "image_urls": image_urls,
         "image_paths": image_paths,
         "current_step": "video_done",
@@ -1798,7 +2040,7 @@ def ffmpeg_node(state: ReelState) -> ReelState:
     bg_video    = state.get("background_video_path", "")
     voice_audio = state.get("voice_audio_path", "")
     music_path  = state.get("music_path", "")
-    duration    = state.get("duration", 30)
+    duration    = float(state.get("duration", 30) or 30)
     segments    = state.get("segments", [])
 
     width  = int(os.getenv("REEL_WIDTH", 1080))
@@ -1888,8 +2130,12 @@ def ffmpeg_node(state: ReelState) -> ReelState:
         cmd += ["-an"]
 
     # Output settings
+    if has_voice:
+        cmd += ["-shortest"]
+    else:
+        cmd += ["-t", f"{duration:.3f}"]
+
     cmd += [
-        "-t", str(duration),
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "23",

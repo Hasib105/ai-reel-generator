@@ -17,10 +17,8 @@ imageio-ffmpeg>=0.5.1
 # moviepy>=2.1.1
 # ffmpeg-python>=0.2.0
 
-# API & Web
-fastapi>=0.115.0
-uvicorn>=0.32.0
-python-multipart>=0.0.12
+# Web UI
+streamlit>=1.45.0
 httpx>=0.28.0
 requests>=2.32.0
 

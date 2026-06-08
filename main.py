@@ -20,7 +20,23 @@ from rich import print as rprint
 load_dotenv()
 
 app = typer.Typer()
-console = Console()
+
+
+class SafeConsole(Console):
+    """Rich console that tolerates Windows terminals without UTF-8 output."""
+
+    def print(self, *objects, **kwargs):
+        encoding = getattr(self.file, "encoding", None) or "utf-8"
+        safe_objects = []
+        for obj in objects:
+            if isinstance(obj, str):
+                safe_objects.append(obj.encode(encoding, "replace").decode(encoding))
+            else:
+                safe_objects.append(obj)
+        super().print(*safe_objects, **kwargs)
+
+
+console = SafeConsole()
 
 
 @app.command()
@@ -204,12 +220,27 @@ def news(
 @app.command()
 def serve(
     host: str = typer.Option("0.0.0.0", "--host"),
-    port: int = typer.Option(8000, "--port"),
+    port: int = typer.Option(8501, "--port"),
 ):
-    """🌐 Start the FastAPI web server."""
-    import uvicorn
-    console.print(f"[bold green]Starting API server on {host}:{port}[/bold green]")
-    uvicorn.run("api:app", host=host, port=port, reload=True)
+    """Start the Streamlit web app."""
+    import subprocess
+    import sys
+
+    console.print(f"[bold green]Starting Streamlit app on {host}:{port}[/bold green]")
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "streamlit",
+            "run",
+            "streamlit_app.py",
+            "--server.address",
+            host,
+            "--server.port",
+            str(port),
+        ],
+        check=False,
+    )
 
 
 if __name__ == "__main__":

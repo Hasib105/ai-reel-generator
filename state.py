@@ -14,6 +14,7 @@ import operator
 VALID_STYLES = ("viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "history", "auto")
 VALID_RENDERERS = ("auto", "hybrid", "ffmpeg")
 VALID_IMAGE_SOURCES = ("auto", "google", "tavily", "none")
+VALID_INPUT_MODES = ("topic", "script", "audio")
 StyleType = Literal["viral", "educational", "storytelling", "cinematic", "news", "comedy", "motivational", "history", "auto"]
 RendererType = Literal["auto", "hybrid", "ffmpeg"]
 
@@ -38,14 +39,21 @@ class ReelState(TypedDict):
     """
 
     # ── Input ─────────────────────────────────────────────────
+    job_id: str                         # API job id, empty for CLI runs
     topic: str                          # User-provided topic
+    input_mode: str                     # topic | script | audio
+    source_script: str                  # User-pasted script, if provided
+    source_audio_path: Optional[str]    # Uploaded narration audio, if provided
+    source_audio_filename: str          # Original uploaded audio filename
     style: str                          # "educational" | "viral" | "storytelling"
-    duration: int                       # Target seconds (15 / 30 / 60)
+    duration: float                     # Topic target seconds; script/audio modes use audio length
     language: str                       # "en" / "bn" / etc.
     renderer: str                       # Requested renderer: auto | hybrid | ffmpeg
     audio_enabled: bool                 # Whether to generate/use narration audio
     image_source: str                   # auto | google | tavily | none
+    prefer_ai_images: bool              # Bias image search toward AI-generated/digital art visuals
     image_search_query: str             # Optional override for image search
+    generated_image_query: str          # AI/fallback query derived from the final script
     image_urls: List[str]               # Source image URLs (if fetched)
     image_paths: List[str]              # Downloaded image file paths
     latest_news: bool                   # Auto-select one current news topic
@@ -91,15 +99,21 @@ class ReelState(TypedDict):
 def create_initial_state(
     topic: str,
     style: str = "auto",
-    duration: int = 30,
+    duration: float = 30,
     language: str = "english",
     renderer: str = "auto",
     audio_enabled: bool = True,
     image_source: str = "auto",
+    prefer_ai_images: bool = False,
     image_query: str = "",
     latest_news: bool = False,
     news_query: str = "",
     news_country: str = "",
+    input_mode: str = "topic",
+    source_script: str = "",
+    source_audio_path: Optional[str] = None,
+    source_audio_filename: str = "",
+    job_id: str = "",
 ) -> ReelState:
     """
     Factory function to create a properly initialized ReelState.
@@ -107,7 +121,7 @@ def create_initial_state(
     Args:
         topic: The reel topic
         style: One of 'viral', 'educational', 'storytelling'
-        duration: Target duration in seconds (15-60)
+        duration: Topic target duration in seconds (15-60). Script/audio modes are later driven by audio length.
         language: Language for TTS
         image_source: Background image source (auto | google | tavily | none)
         image_query: Optional override for image search query
@@ -118,13 +132,40 @@ def create_initial_state(
     Returns:
         A fully initialized ReelState dictionary
     """
+    clean_topic = (topic or "").strip()
+    clean_source_script = (source_script or "").strip()
+    clean_source_audio_path = (source_audio_path or "").strip() or None
+
+    normalized_input_mode = (input_mode or "topic").lower().strip()
+    if normalized_input_mode not in VALID_INPUT_MODES:
+        normalized_input_mode = "topic"
+    if clean_source_audio_path:
+        normalized_input_mode = "audio"
+    elif clean_source_script:
+        normalized_input_mode = "script"
+
+    if not clean_topic:
+        if clean_source_audio_path:
+            clean_topic = "Uploaded audio reel"
+        elif clean_source_script:
+            clean_topic = "Custom script reel"
+        else:
+            clean_topic = "Untitled reel"
+
     # Validate and normalize style
     normalized_style = style.lower().strip()
     if normalized_style not in VALID_STYLES:
         normalized_style = "auto"  # Default to auto so AI suggests it
 
-    # Clamp duration to valid range
-    clamped_duration = max(15, min(60, duration))
+    try:
+        duration_value = float(duration)
+    except (TypeError, ValueError):
+        duration_value = 30.0
+
+    if normalized_input_mode == "topic":
+        duration_value = max(15.0, min(60.0, duration_value))
+    else:
+        duration_value = max(1.0, duration_value)
 
     normalized_renderer = (renderer or os.getenv("REEL_RENDERER", "auto")).lower().strip()
     if normalized_renderer not in VALID_RENDERERS:
@@ -137,14 +178,21 @@ def create_initial_state(
     image_query = (image_query or "").strip()
 
     return ReelState(
-        topic=topic,
+        job_id=(job_id or "").strip(),
+        topic=clean_topic,
+        input_mode=normalized_input_mode,
+        source_script=clean_source_script,
+        source_audio_path=clean_source_audio_path,
+        source_audio_filename=(source_audio_filename or "").strip(),
         style=normalized_style,
-        duration=clamped_duration,
-        language=_normalize_language(language, topic),
+        duration=duration_value,
+        language=_normalize_language(language, clean_topic),
         renderer=normalized_renderer,
         audio_enabled=audio_enabled,
         image_source=normalized_image_source,
+        prefer_ai_images=bool(prefer_ai_images),
         image_search_query=image_query,
+        generated_image_query="",
         image_urls=[],
         image_paths=[],
         latest_news=latest_news,

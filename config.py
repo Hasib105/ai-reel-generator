@@ -27,7 +27,7 @@ class Settings:
 
     @property
     def groq_script_model(self) -> str:
-        return os.getenv("GROQ_SCRIPT_MODEL", "llama-3.3-70b-versatile")
+        return os.getenv("GROQ_SCRIPT_MODEL", "openai/gpt-oss-120b")
 
     @property
     def groq_tts_model(self) -> str:

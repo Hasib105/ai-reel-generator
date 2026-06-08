@@ -20,6 +20,11 @@ class ScriptOutput(BaseModel):
     background_style: str = Field(description="One of: neural_grid, floating_cards, code_stream, news_wall, cinematic_glow, playful_shapes, minimal_mesh")
 
 
+class ImageQueryOutput(BaseModel):
+    image_type: str = Field(description="Best visual type for this script, e.g. documentary photo, news photo, historical map, product screenshot, infographic, or AI generated digital art")
+    query: str = Field(description="Specific online image search query generated from the finished script")
+
+
 class NewsSelectionOutput(BaseModel):
     topic: str = Field(description="One specific current news topic selected for the reel")
     summary: str = Field(description="Brief factual summary of the selected story")
